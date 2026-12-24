@@ -104,6 +104,10 @@ def test_step_verification_rejects_stale_weights_and_missing_decode(tmp_path):
         for v in range(3)
     )
     for step in (1, 2):
+        evidence.append(
+            "generate_sequences summary: num_input_prompts=16 num_success_sessions=32 num_failed_sessions=0 "
+            "num_success_outputs=32 num_unfinished_episodes=0 num_failed_uids=0 failure_reasons=[]"
+        )
         fields = {
             "training/global_step": step,
             "rollout/moe/routed_experts_found": 1,
@@ -119,6 +123,11 @@ def test_step_verification_rejects_stale_weights_and_missing_decode(tmp_path):
         evidence.append(f"step:{step} - " + " - ".join(f"{k}:{v}" for k, v in fields.items()))
     log.write_text("\n".join(evidence))
     assert not verify(log, "pd-train")["issues"]
+    log.write_text("\n".join(evidence).replace("num_failed_sessions=0", "num_failed_sessions=1", 1))
+    assert any("num_failed_sessions" in item for item in verify(log, "pd-train")["issues"])
+    log.write_text("\n".join(evidence).replace("generate_sequences summary:", "", 1))
+    assert any("two rollout summaries" in item for item in verify(log, "pd-train")["issues"])
+    log.write_text("\n".join(evidence))
     log.write_text(
         log.read_text()
         .replace("role=decode", "role=prefill")

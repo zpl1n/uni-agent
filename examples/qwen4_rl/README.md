@@ -1,6 +1,8 @@
 # 在 Uni-Agent 上开发 Qwen4-35B-A3B 的 Ascend RL
 
-本目录提供 GRPO 配置、版本检查、SGLang PD 对照工具和适配 [verl #9338](https://github.com/verl-project/verl/pull/9338) 的六个补丁。首轮范围为单机、文本工具调用、BF16、冻结 Host VP 词表、R3 专家路由回放。默认用 SGLang 生成、FSDP-Turbo 训练，vLLM-Ascend 用于对照。**目前通过了 CPU 测试和 Hydra 配置合成，尚无本项目的实卡 RL 或 PD 结果。**
+本目录提供 GRPO 配置、版本检查、SGLang PD 对照工具和适配 [verl #9338](https://github.com/verl-project/verl/pull/9338) 的六个补丁。首轮范围为单机、文本工具调用、BF16、冻结 Host VP 词表、R3 专家路由回放。默认用 SGLang 生成、FSDP-Turbo 训练，vLLM-Ascend 用于对照。
+
+vLLM-Ascend + FSDP-Turbo 已完成两步实卡 GRPO 验证。验收要求两批各 16 个输入、32 个成功会话和 32 个输出，失败会话、失败 UID 和未完成任务数均为零。跨后端比较时请留意输出层的精度，vLLM 在该次验证中将 `lm_head.weight` 从 FP32 转为 BF16。
 
 ## 源码准备
 

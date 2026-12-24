@@ -6,6 +6,14 @@ from collections import Counter
 
 TRACE = re.compile(r"UA_QWEN4_TRACE event=(ipc|r3) (.*)")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+SMOKE_BATCH = {
+    "num_input_prompts": 16,
+    "num_success_sessions": 32,
+    "num_failed_sessions": 0,
+    "num_success_outputs": 32,
+    "num_unfinished_episodes": 0,
+    "num_failed_uids": 0,
+}
 
 
 def _metrics(line):
@@ -26,10 +34,18 @@ def verify(log, stage):
     steps = {}
     published = set()
     phases = Counter()
+    batches = []
     issues = []
     with log.open(encoding="utf-8", errors="replace") as source:
         for raw in source:
             line = ANSI.sub("", raw)
+            if "generate_sequences summary:" in line:
+                summary = line.split("generate_sequences summary:", 1)[1].partition("failure_reasons=")[0]
+                batch = {k: int(v) for k, v in re.findall(r"\b(num_\w+)=(\d+)(?=\s|$)", summary)}
+                batches.append(batch)
+                for key, expected in SMOKE_BATCH.items():
+                    if batch.get(key) != expected:
+                        issues.append(f"Rollout batch {len(batches)} expected {key}={expected}, saw {batch.get(key)}")
             if "training/global_step:" in line:
                 fields = _metrics(line)
                 if fields.get("training/global_step") in (1, 2):
@@ -44,6 +60,8 @@ def verify(log, stage):
                         published.add((detail["role"], int(detail["replica"]), int(detail["version"])))
                 except (KeyError, ValueError):
                     issues.append(f"Incomplete {trace.group(1)} trace")
+    if len(batches) != 2:
+        issues.append(f"Expected two rollout summaries, saw {len(batches)}")
     kept = {}
     for step in (1, 2):
         if step not in steps:
@@ -77,4 +95,10 @@ def verify(log, stage):
         for version in (0, 1, 2):
             if (role, replica, version) not in published:
                 issues.append(f"No successful publication for {role} replica {replica} v{version}")
-    return {"steps": kept, "r3_input_phases": dict(phases), "ipc": sorted(published), "issues": issues}
+    return {
+        "steps": kept,
+        "rollout_batches": batches,
+        "r3_input_phases": dict(phases),
+        "ipc": sorted(published),
+        "issues": issues,
+    }
