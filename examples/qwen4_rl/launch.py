@@ -19,8 +19,8 @@ PATCHES = (
     "verl-sglang-npu-topology.patch",
     "verl-sglang-trace.patch",
 )
-# The driver sees all cards. Ray masks training actors individually. Only
-# SGLangPDReplica sets shared visibility and NOSET for the two serving actors.
+# Leave trainer visibility to verl's NPU platform. The two SGLang servers
+# require the full physical device list for the transfer engine.
 PD_DEVICES = "0,1,2,3,4,5,6,7"
 PD_ENV = {
     "MC_USE_TENT": "1",

@@ -1,6 +1,5 @@
 diff --git a/tests/workers/rollout/test_sglang_npu_pd_on_cpu.py b/tests/workers/rollout/test_sglang_npu_pd_on_cpu.py
 new file mode 100644
-index 0000000..1e5a216
 --- /dev/null
 +++ b/tests/workers/rollout/test_sglang_npu_pd_on_cpu.py
 @@ -0,0 +1,353 @@
@@ -61,7 +60,7 @@ index 0000000..1e5a216
 +
 +    async def call(self, callback, *args):
 +        self.ray.get_runtime_context.return_value = self
-+        self.device.current_device.return_value = self.local
++        self.device.current_device.return_value = 0  # Ray callbacks may run on an unbound thread.
 +        self.device.device_count.return_value = len(self.visible.split(","))
 +        env = {"RANK": str(self.rank), "WORLD_SIZE": "8", "LOCAL_RANK": str(self.local), VISIBLE: self.visible}
 +        env["CUDA_VISIBLE_DEVICES"] = str(self.rank)
@@ -383,11 +382,11 @@ diff --git a/verl/workers/rollout/sglang/sglang_pd_replica.py b/verl/workers/rol
 +        raise ValueError(f"Invalid {visible_devices_keyword} for NPU PD rank {rank}: {visible}")
 +    devices = tuple(map(int, visible))
 +    runtime = get_torch_device()
-+    local = runtime.current_device()
-+    # A shared visibility list must use the same logical indices on both sides of IPC.
++    # Ray's RPC thread may default to device 0. Verify the training actor's binding against Ray below.
++    local = int(os.environ["LOCAL_RANK"]) if len(devices) == 8 else int(os.getenv("LOCAL_RANK", "0"))
 +    expected = rank if len(devices) == 8 else 0
-+    if runtime.device_count() != len(devices) or local != expected or int(os.getenv("LOCAL_RANK", "0")) != local:
-+        raise ValueError(f"NPU PD rank {rank} expects local device {expected}, got {local} with visibility {visible}")
++    if runtime.device_count() != len(devices) or local != expected:
++        raise ValueError(f"NPU PD rank {rank} expected local rank {expected}, got {local}, visible={visible}")
 +    assigned = context.get_accelerator_ids().get("NPU", [])
 +    if len(assigned) != 1 or int(assigned[0]) != devices[local]:
 +        raise ValueError(f"NPU PD rank {rank} uses device {devices[local]}, Ray assigned {assigned}")
