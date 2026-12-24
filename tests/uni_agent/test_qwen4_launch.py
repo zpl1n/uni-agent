@@ -68,6 +68,12 @@ def test_run_uses_side_checkout_and_explicit_inputs(tmp_path, monkeypatch):
     assert env["PYTHONPATH"].split(os.pathsep)[0] == str(tmp_path / "verl-qwen4")
     assert env["train_path"] == str(tmp_path / "train")
     assert "actor_rollout_ref.rollout.load_format=auto" in call.call_args.args[0]
+    output = tmp_path / "results"
+    output.mkdir()
+    monkeypatch.setenv("UA_RUN_DIR", str(output))
+    launch.main()
+    assert call.call_args.kwargs["cwd"] == output
+    assert call.call_args.args[0][1] == str(tmp_path / "verl-qwen4" / launch.RECIPE)
 
 
 def test_source_check_rejects_wrong_head(tmp_path, monkeypatch):

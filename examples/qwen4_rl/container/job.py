@@ -23,6 +23,7 @@ def main(stage):
     backend = "vllm" if stage.endswith("vllm") else "sglang"
     live = not stage.startswith("check-")
     os.environ.update(
+        UA_RUN_DIR=str(OUT),
         LOG_DIR=str(OUT / "logs"),
         UNI_AGENT_LOG_DIR=str(OUT / "agent"),
         CHECKPOINT_DIR=str(OUT / "ckpt"),

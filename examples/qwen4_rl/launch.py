@@ -215,13 +215,16 @@ def main():
             parser.error("Provide --model with --train and --val or --smoke-dir")
         if value is not None:
             env[key] = str(value.resolve())
-    cmd = ["bash", RECIPE, *extra]
+    # vLLM-Ascend creates runtime/report in the process working directory.
+    # The container mounts the source checkout read-only.
+    run_dir = Path(os.environ.get("UA_RUN_DIR", verl)).resolve()
+    cmd = ["bash", str(verl / RECIPE), *extra]
     if os.getenv("UA_HYDRA_DIR"):
         cmd.append("hydra.run.dir=" + json.dumps(os.environ["UA_HYDRA_DIR"]))
     if args.render_config:
         cmd.extend(["--cfg", "job"])
     if not execute:
-        print(f"cd {shlex.quote(str(verl))}")
+        print(f"cd {shlex.quote(str(run_dir))}")
         print(shlex.join(["env", *(f"{k}={v}" for k, v in env.items()), *cmd]))
         return
     for file in [
@@ -236,7 +239,7 @@ def main():
             parser.error(f"Missing file {file}")
     if json.loads((args.model / "config.json").read_text(encoding="utf-8")).get("model_type") != "qwen4_moe":
         parser.error("Expected a qwen4_moe checkpoint")
-    subprocess.run(cmd, cwd=verl, env={**os.environ, **env}, check=True)
+    subprocess.run(cmd, cwd=run_dir, env={**os.environ, **env}, check=True)
 
 
 if __name__ == "__main__":
