@@ -4,6 +4,8 @@
 
 vLLM-Ascend + FSDP-Turbo 已完成两步实卡 GRPO 验证。验收要求两批各 16 个输入、32 个成功会话和 32 个输出，失败会话、失败 UID 和未完成任务数均为零。跨后端比较时请留意输出层的精度，vLLM 在该次验证中将 `lm_head.weight` 从 FP32 转为 BF16。
 
+Ascend 950 不支持对 NZ 格式的 MoE gate/up 权重切片执行原地 `copy_`。SGLang 训练及独立对照服务通过 `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=on` 保持 ND 格式，以支持增量刷新。该选择可能影响吞吐。
+
 ## 源码准备
 
 以下命令在 Uni-Agent 仓库根目录执行。将 `verl-qwen4`、`FSDPTurbo` 和 `sglang` 作为同级目录，分别使用 [verl #9338](https://github.com/verl-project/verl/pull/9338)、[FSDPTurbo](https://gitcode.com/Ascend/FSDPTurbo) 和 [SGLang](https://github.com/sgl-project/sglang)。保留原始 `verl` 子模块供回归比较。

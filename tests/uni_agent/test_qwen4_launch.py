@@ -126,6 +126,10 @@ export HF_MODEL_PATH=. train_path=train test_path=test
     assert rr.actor.fsdp_config.router_replay.mode == "R3"
     assert rr.rollout.enable_rollout_routing_replay and rr.rollout.calculate_log_probs
     assert rr.rollout.name == backend
+    expected_format_flag = "on" if backend == "sglang" else None
+    assert (
+        cfg.ray_kwargs.ray_init.runtime_env.env_vars.get("SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT") == expected_format_flag
+    )
     assert rr.rollout.load_format == ("auto" if backend == "sglang" else "dummy")
     assert rr.rollout.disaggregation.enabled == pd
     assert rr.rollout.custom.get("qwen4_npu_pd", False) == pd

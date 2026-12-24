@@ -33,6 +33,7 @@ def test_preview_does_not_touch_devices_or_read_model(monkeypatch, capsys):
         assert "--quantization" not in cmd and "--speculative-algorithm" not in cmd
         assert env["ASCEND_RT_VISIBLE_DEVICES"] == "0,1,2,3,4,5,6,7"
         assert env["SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS"] == "0"
+        assert env["SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT"] == "on"
         if role == "reference":
             assert "--disaggregation-mode" not in cmd and "MC_USE_TENT" not in env
         else:

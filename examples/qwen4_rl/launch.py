@@ -116,6 +116,8 @@ def overrides(backend, task, pd=False, *, smoke=False):
     if backend == "sglang":
         args += [
             f"{rollout}.name=sglang",
+            # Ascend 950 cannot copy IPC weights into slices of an NZ gate/up tensor.
+            "++ray_kwargs.ray_init.runtime_env.env_vars.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=on",
             # Frozen PLE weights are absent from the actor's incremental updates.
             f"{rollout}.load_format=auto",
             f"++{rollout}.engine_kwargs.sglang.enable_fp32_lm_head=True",

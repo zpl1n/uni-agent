@@ -47,6 +47,8 @@ def plan(args, directory):
         env = {
             "ASCEND_RT_VISIBLE_DEVICES": DEVICES,
             "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS": "0",
+            # Match the updatable ND weights used by the RL servers.
+            "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT": "on",
             "PYTHONPATH": str(args.sglang_root / "python"),
         }
         cmd = [
