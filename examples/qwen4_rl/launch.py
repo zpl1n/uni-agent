@@ -19,6 +19,9 @@ PATCHES = (
     "verl-sglang-npu-topology.patch",
     "verl-sglang-trace.patch",
 )
+# The driver sees all cards. Ray masks training actors individually. Only
+# SGLangPDReplica sets shared visibility and NOSET for the two serving actors.
+PD_DEVICES = "0,1,2,3,4,5,6,7"
 PD_ENV = {
     "MC_USE_TENT": "1",
     "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
@@ -27,8 +30,6 @@ PD_ENV = {
     "SGLANG_MOONCAKE_TRANSFER_ENGINE": "te",
     "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS": "0",
     "SGLANG_MOONCAKE_SEND_AUX_TCP": "0",
-    "ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7",
-    "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1",
 }
 
 
@@ -173,10 +174,7 @@ def main():
     if args.pd and args.run:
         if not Path(os.environ.get("MC_TENT_CONF", "")).is_file() or not os.getenv("SGLANG_HOST_IP"):
             parser.error("NPU PD needs MC_TENT_CONF and SGLANG_HOST_IP for the local MemFabric interface")
-        if (
-            os.getenv("ASCEND_RT_VISIBLE_DEVICES", PD_ENV["ASCEND_RT_VISIBLE_DEVICES"])
-            != PD_ENV["ASCEND_RT_VISIBLE_DEVICES"]
-        ):
+        if os.getenv("ASCEND_RT_VISIBLE_DEVICES", PD_DEVICES) != PD_DEVICES:
             parser.error("NPU PD needs physical devices 0..7 in rank order")
     try:
         if args.check_sources or execute:
@@ -217,7 +215,7 @@ def main():
         env.update({key: os.getenv(key, value) for key, value in PD_ENV.items()})
         if os.getenv("MC_TENT_CONF"):
             env["MC_TENT_CONF"] = str(Path(os.environ["MC_TENT_CONF"]).resolve())
-        env.update(NNODES="1", NDEVICES_PER_NODE="8", GEN_TP="4")
+        env.update(NNODES="1", NDEVICES_PER_NODE="8", GEN_TP="4", ASCEND_RT_VISIBLE_DEVICES=PD_DEVICES)
     for key, value in [("HF_MODEL_PATH", args.model), ("train_path", args.train), ("test_path", args.val)]:
         if value is None and execute:
             parser.error("Provide --model with --train and --val or --smoke-dir")
@@ -247,7 +245,10 @@ def main():
             parser.error(f"Missing file {file}")
     if json.loads((args.model / "config.json").read_text(encoding="utf-8")).get("model_type") != "qwen4_moe":
         parser.error("Expected a qwen4_moe checkpoint")
-    subprocess.run(cmd, cwd=run_dir, env={**os.environ, **env}, check=True)
+    child_env = {**os.environ, **env}
+    if args.pd:
+        child_env.pop("RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES", None)
+    subprocess.run(cmd, cwd=run_dir, env=child_env, check=True)
 
 
 if __name__ == "__main__":

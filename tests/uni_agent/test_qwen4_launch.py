@@ -74,6 +74,16 @@ def test_run_uses_side_checkout_and_explicit_inputs(tmp_path, monkeypatch):
     launch.main()
     assert call.call_args.kwargs["cwd"] == output
     assert call.call_args.args[0][1] == str(tmp_path / "verl-qwen4" / launch.RECIPE)
+    no_set = "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"
+    monkeypatch.setenv(no_set, "1")
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", launch.PD_DEVICES)
+    monkeypatch.setenv("MC_TENT_CONF", str(tmp_path / "config.json"))
+    monkeypatch.setenv("SGLANG_HOST_IP", "192.0.2.10")
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--pd"])
+    launch.main()
+    child = call.call_args.kwargs["env"]
+    assert child["ASCEND_RT_VISIBLE_DEVICES"] == launch.PD_DEVICES
+    assert no_set not in child and os.environ[no_set] == "1"
 
 
 @pytest.mark.parametrize("backend", ["sglang", "vllm"])
@@ -147,6 +157,10 @@ export HF_MODEL_PATH=. train_path=train test_path=test
     )
     assert rr.rollout.load_format == ("auto" if backend == "sglang" else "dummy")
     assert rr.rollout.disaggregation.enabled == pd
+    if pd:
+        worker_env = cfg.ray_kwargs.ray_init.runtime_env.env_vars
+        assert "ASCEND_RT_VISIBLE_DEVICES" not in worker_env
+        assert "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES" not in worker_env
     assert rr.rollout.custom.get("qwen4_npu_pd", False) == pd
     if smoke:
         assert cfg.data.apply_chat_template_kwargs.reasoning_effort == "off"
