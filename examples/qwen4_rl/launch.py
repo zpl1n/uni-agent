@@ -36,7 +36,7 @@ def git(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
 
 
-def check_sources(workspace, *, check_patches=True, report_status=True):
+def check_sources(workspace, *, check_patches=True, report_status=True, backend="sglang"):
     """Check individual checkouts, including nested submodules. Never fetch or reset."""
     # A caller may supply a stricter source manifest. The PR base is mandatory by default.
     manifest = HERE / "sources.lock.json"
@@ -69,13 +69,16 @@ def check_sources(workspace, *, check_patches=True, report_status=True):
         except subprocess.CalledProcessError as exc:
             errors.append(f"{name} failed {exc.cmd[3]} check in {repo}")
     if check_patches:
-        for name in PATCHES:
+        required = [("verl-qwen4", name) for name in PATCHES]
+        if backend == "sglang":
+            required.append(("sglang", "sglang/ascend-gdn-state.patch"))
+        for checkout, name in required:
             patch = HERE / "patches" / name
             try:
-                git(workspace / "verl-qwen4", "apply", "--reverse", "--check", str(patch))
-                print(f"{patch.name} applied")
+                git(workspace / checkout, "apply", "--reverse", "--check", str(patch))
+                print(f"{patch.name} applied in {checkout}")
             except subprocess.CalledProcessError:
-                errors.append(f"{patch.name} missing or modified in verl-qwen4")
+                errors.append(f"{patch.name} missing or modified in {checkout}")
     if errors:
         raise ValueError("\n".join(errors))
 
@@ -177,7 +180,7 @@ def main():
             parser.error("NPU PD needs physical devices 0..7 in rank order")
     try:
         if args.check_sources or execute:
-            check_sources(workspace, report_status=not args.no_status)
+            check_sources(workspace, report_status=not args.no_status, backend=args.backend)
         if args.check_sources:
             return
         extra = overrides(args.backend, task, args.pd, smoke=bool(args.smoke_dir))

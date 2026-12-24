@@ -6,6 +6,13 @@ vLLM-Ascend + FSDP-Turbo 已完成两步实卡 GRPO 验证。验收要求两批�
 
 Ascend 950 不支持对 NZ 格式的 MoE gate/up 权重切片执行原地 `copy_`。SGLang 训练及独立对照服务通过 `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=on` 保持 ND 格式，以支持增量刷新。该选择可能影响吞吐。
 
+SGLang 的 Ascend GDN 预填充算子要求 `chunk_state` 与 `initial_state` 精度一致。Qwen4 使用 BF16 的键和 FP32 的循环状态。对 SGLang `c3050b9f` 应用[状态精度补丁](patches/sglang/ascend-gdn-state.patch)，让分块缓冲区继承循环状态的精度。以下命令从 Uni-Agent 根目录执行一次。使用 vLLM 时无需该补丁，单独检查时可指定 `--check-sources --backend vllm`。
+
+```bash
+git -C ../sglang apply --check --whitespace=error-all "$PWD"/examples/qwen4_rl/patches/sglang/ascend-gdn-state.patch
+git -C ../sglang apply --whitespace=error-all "$PWD"/examples/qwen4_rl/patches/sglang/ascend-gdn-state.patch
+```
+
 ## 源码准备
 
 以下命令在 Uni-Agent 仓库根目录执行。将 `verl-qwen4`、`FSDPTurbo` 和 `sglang` 作为同级目录，分别使用 [verl #9338](https://github.com/verl-project/verl/pull/9338)、[FSDPTurbo](https://gitcode.com/Ascend/FSDPTurbo) 和 [SGLang](https://github.com/sgl-project/sglang)。保留原始 `verl` 子模块供回归比较。

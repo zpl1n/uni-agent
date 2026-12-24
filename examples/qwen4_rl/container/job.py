@@ -45,7 +45,7 @@ def main(stage):
         UA_HYDRA_DIR=str(OUT / "hydra"),
         RAY_TMPDIR="/tmp",
     )
-    run(EXAMPLE / "launch.py", "--check-sources", *(["--no-status"] if live else []))
+    run(EXAMPLE / "launch.py", "--check-sources", "--backend", backend, *(["--no-status"] if live else []))
     options = ["--devices"] if live else []
     if stage == "check-kernel" or (live and backend == "sglang"):
         options.append("--kernel")
