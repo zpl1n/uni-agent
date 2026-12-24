@@ -1,4 +1,4 @@
-"""Compose the Uni-Agent Qwen4 GRPO job on top of the locked verl #9338 recipe."""
+"""Compose the Uni-Agent Qwen4 GRPO job using pinned sibling checkouts."""
 
 import argparse
 import json
@@ -11,15 +11,6 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 RECIPE = "examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh"
 DEFAULT_TASK = ROOT / "examples/quickstart/training/task_config_react.yaml"
-PATCHES = (
-    "verl-moe-metrics.patch",
-    "verl-ray-env.patch",
-    "verl-sglang-pd-lifecycle.patch",
-    "verl-sglang-pd-routes.patch",
-    "verl-sglang-qwen4-ipc.patch",
-    "verl-sglang-npu-topology.patch",
-    "verl-sglang-trace.patch",
-)
 # Leave trainer visibility to verl's NPU platform. The two SGLang servers
 # require the full physical device list for the transfer engine.
 PD_DEVICES = "0,1,2,3,4,5,6,7"
@@ -38,16 +29,24 @@ def git(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
 
 
-def check_sources(workspace, *, check_patches=True, report_status=True, backend="sglang"):
-    """Check individual checkouts, including nested submodules. Never fetch or reset."""
-    # A caller may supply a stricter source manifest. The PR base is mandatory by default.
-    manifest = HERE / "sources.lock.json"
-    if manifest.is_file():
-        lock = json.loads(manifest.read_text(encoding="utf-8"))
-    else:
-        lock = {"verl-qwen4": {"revision": "b7288f3ce3c53d24160764cdb14726d222529f25"}}
+def _source_url(url):
+    for prefix in ("git@github.com:", "ssh://git@github.com/"):
+        if url.startswith(prefix):
+            url = "https://github.com/" + url.removeprefix(prefix)
+    return url.removesuffix(".git")
+
+
+def check_sources(workspace, *, report_status=True, backend="sglang"):
+    """Verify committed revisions without fetching, patching or changing checkouts."""
+    lock = json.loads((HERE / "sources.lock.json").read_text(encoding="utf-8"))
+    required = {"verl-qwen4", "sglang"} if backend == "sglang" else {"verl-qwen4"}
+    missing = required.difference(lock)
+    if missing:
+        raise ValueError(f"Missing source pins: {', '.join(sorted(missing))}")
     errors = []
     for name, spec in lock.items():
+        if backend == "vllm" and name.split("/")[0] in {"sglang", "sgl-kernel-npu"}:
+            continue
         repo = ROOT if name == "uni-agent" else workspace / name
         if name.startswith("uni-agent/"):
             repo = ROOT / name.removeprefix("uni-agent/")
@@ -60,27 +59,17 @@ def check_sources(workspace, *, check_patches=True, report_status=True, backend=
                 git(repo, "merge-base", "--is-ancestor", spec["revision"], head)
             elif head != spec["revision"]:
                 errors.append(f"{name} expected {spec['revision']}, got {head}")
-            if spec.get("url") and git(repo, "remote", "get-url", "origin").removesuffix(".git") != spec[
-                "url"
-            ].removesuffix(".git"):
-                errors.append(f"{name} expected origin {spec['url']}")
+            # A checkout may keep the upstream as origin and the fork as a second remote.
+            remotes = git(repo, "config", "--local", "--get-regexp", r"^remote\..+\.url$")
+            urls = {_source_url(line.partition(" ")[2]) for line in remotes.splitlines()}
+            if _source_url(spec["url"]) not in urls:
+                errors.append(f"{name} expected a remote for {spec['url']}")
             state = ""
             if report_status:
                 state = "modified" if git(repo, "status", "--porcelain", "--ignore-submodules=all") else "clean"
             print(f"{name:40} {head[:12]} {state}")
         except subprocess.CalledProcessError as exc:
             errors.append(f"{name} failed {exc.cmd[3]} check in {repo}")
-    if check_patches:
-        required = [("verl-qwen4", name) for name in PATCHES]
-        if backend == "sglang":
-            required.append(("sglang", "sglang/ascend-gdn-state.patch"))
-        for checkout, name in required:
-            patch = HERE / "patches" / name
-            try:
-                git(workspace / checkout, "apply", "--reverse", "--check", str(patch))
-                print(f"{patch.name} applied in {checkout}")
-            except subprocess.CalledProcessError:
-                errors.append(f"{patch.name} missing or modified in {checkout}")
     if errors:
         raise ValueError("\n".join(errors))
 
@@ -150,7 +139,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-status", action="store_true", help="skip informational Git worktree scans")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--check-sources", action="store_true", help="verify revisions and integration patches only")
+    mode.add_argument("--check-sources", action="store_true", help="verify the source lock without running training")
     mode.add_argument("--run", action="store_true", help="execute the recipe using a reviewed checkpoint")
     mode.add_argument("--render-config", action="store_true", help="ask Hydra to print the job without training")
     mode.add_argument("--dry-run", action="store_true", help="print the job without loading the checkpoint (default)")

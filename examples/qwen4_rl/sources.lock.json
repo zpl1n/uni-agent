@@ -1,0 +1,12 @@
+{
+  "verl-qwen4": {
+    "url": "https://github.com/zpl1n/verl.git",
+    "ref": "refs/heads/publish/qwen4-ascend-rl-pd",
+    "revision": "f97dc2ebb19ab3e7689f08c2984ec96cb0f99962"
+  },
+  "sglang": {
+    "url": "https://github.com/zpl1n/sglang.git",
+    "ref": "refs/heads/publish/qwen4-ascend-rl-pd",
+    "revision": "fb08255eff4d8730d3fffe677a6cda4ba9ff1e4d"
+  }
+}

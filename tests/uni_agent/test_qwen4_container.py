@@ -1,8 +1,6 @@
 """Exercise the host-side job guard and verify safetensors without accelerator hardware."""
 
-import ast
 import json
-import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -82,38 +80,6 @@ def test_only_retry_live_device_preflight(codes, live, monkeypatch):
         job.run_preflight("sglang", options)
     assert attempt.call_count == len(codes)
     assert sleep.call_count == len(codes) - 1
-
-
-@pytest.mark.parametrize("state_dtype", ["float32", "bfloat16"])
-def test_sglang_gdn_chunk_state_matches_recurrent_state(state_dtype):
-    """Exercise the real SGLang allocation without importing its NPU runtime."""
-    root = Path(os.environ.get("SGLANG_ROOT", Path(__file__).resolve().parents[3] / "sglang"))
-    source = root / "python/sglang/srt/hardware_backend/npu/attention/ascend_gdn_backend.py"
-    if not source.is_file() and "SGLANG_ROOT" not in os.environ:
-        pytest.skip("Requires the SGLang checkout")
-    import torch
-
-    tree = ast.parse(source.read_text(encoding="utf-8"))
-    (method,) = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "chunk_gdn"]
-    kernel = Mock(return_value=(None, None))
-    scope = {
-        "torch": torch,
-        "l2norm_fwd": lambda x: x,
-        "prepare_chunk_indices": Mock(return_value=range(3)),
-        "chunk_gated_delta_rule": kernel,
-    }
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), scope)
-    q, k, v = [torch.empty(130, heads, dim, dtype=torch.bfloat16) for heads, dim in [(2, 8), (2, 8), (4, 16)]]
-    beta = torch.empty(130, 4, dtype=torch.bfloat16)
-    state = torch.empty(2, 4, 16, 8, dtype=getattr(torch, state_dtype))
-    backend = SimpleNamespace(actual_seq_lengths=torch.tensor([64, 66], dtype=torch.int32))
-    _, _, h = scope["chunk_gdn"](backend, q, k, v, beta.float(), beta, state, torch.tensor([0, 64, 130]))
-    kernel.assert_called_once()
-    assert all(t.dtype == torch.bfloat16 for t in kernel.call_args.args[:3])
-    assert kernel.call_args.kwargs["initial_state"] is state
-    assert kernel.call_args.kwargs["chunk_state"] is h
-    assert h.dtype == state.dtype and h.device == state.device
-    assert h.shape == (3, 4, 16, 8)
 
 
 def test_reject_incomplete_kernel_bundle(tmp_path):

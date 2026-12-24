@@ -1,6 +1,6 @@
 # 在 Uni-Agent 上开发 Qwen4-35B-A3B 的 Ascend RL
 
-本目录提供 GRPO 配置、版本检查、SGLang PD 对照工具和适配 [verl #9338](https://github.com/verl-project/verl/pull/9338) 的七个补丁。首轮范围为单机、文本工具调用、BF16、冻结 Host VP 词表、R3 专家路由回放。默认用 SGLang 生成、FSDP-Turbo 训练，vLLM-Ascend 用于对照。
+本目录提供 GRPO 配置、版本检查和 SGLang PD 对照工具。首轮范围为单机、文本工具调用、BF16、冻结 Host VP 词表、R3 专家路由回放。默认用 SGLang 生成、FSDP-Turbo 训练，vLLM-Ascend 用于对照。
 
 ## 延长训练
 
@@ -24,23 +24,28 @@
 
 Ascend 950 不支持对 NZ 格式的 MoE gate/up 权重切片执行原地 `copy_`。SGLang 训练及独立对照服务通过 `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=on` 保持 ND 格式，以支持增量刷新。该选择可能影响吞吐。
 
-SGLang 的 Ascend GDN 预填充算子要求 `chunk_state` 与 `initial_state` 精度一致。Qwen4 使用 BF16 的键和 FP32 的循环状态。对 SGLang `c3050b9f` 应用[状态精度补丁](patches/sglang/ascend-gdn-state.patch)，让分块缓冲区继承循环状态的精度。以下命令从 Uni-Agent 根目录执行一次。使用 vLLM 时无需该补丁，单独检查时可指定 `--check-sources --backend vllm`。
-
-```bash
-git -C ../sglang apply --check --whitespace=error-all "$PWD"/examples/qwen4_rl/patches/sglang/ascend-gdn-state.patch
-git -C ../sglang apply --whitespace=error-all "$PWD"/examples/qwen4_rl/patches/sglang/ascend-gdn-state.patch
-```
-
 ## 源码准备
 
-以下命令在 Uni-Agent 仓库根目录执行。将 `verl-qwen4`、`FSDPTurbo` 和 `sglang` 作为同级目录，分别使用 [verl #9338](https://github.com/verl-project/verl/pull/9338)、[FSDPTurbo](https://gitcode.com/Ascend/FSDPTurbo) 和 [SGLang](https://github.com/sgl-project/sglang)。保留原始 `verl` 子模块供回归比较。
+Uni-Agent 维护任务、Gateway、训练入口和端到端验收。[sources.lock.json](sources.lock.json) 按完整 Git 提交锁定两个独立仓库，分支名仅用于首次获取代码。两份源码与 `uni-agent` 目录同级。
 
-在独立的 `verl-qwen4` 中检出 `b7288f3c`，初始化其子模块。仅在干净的副本中应用下列七份补丁。`--check-sources` 默认核验 PR 基线及七份补丁的反向校验，并可读取用户自行提供的 `sources.lock.json`。
+| 工作目录 | 锁定提交 | 维护范围 |
+| --- | --- | --- |
+| `../verl-qwen4` | [zpl1n/verl · f97dc2eb](https://github.com/zpl1n/verl/commit/f97dc2ebb19ab3e7689f08c2984ec96cb0f99962) | 基于 [verl #9338](https://github.com/verl-project/verl/pull/9338) 的 NPU PD 调度、R3、权重同步和 MoE 统计 |
+| `../sglang` | [zpl1n/sglang · fb08255e](https://github.com/zpl1n/sglang/commit/fb08255eff4d8730d3fffe677a6cda4ba9ff1e4d) | Ascend GDN 分块缓冲区沿用循环状态的精度，含 BF16 和 FP32 回归测试 |
+
+从 Uni-Agent 根目录执行下列命令，在空的同级目录中准备依赖。已有本地修改的工作树应先保存改动。vLLM 对照可省略 SGLang。训练使用独立的 `verl-qwen4`，仓库原有的 `verl` 子模块继续用于兼容性回归。
 
 ```bash
-git -C ../verl-qwen4 apply --check --whitespace=error-all "$PWD"/examples/qwen4_rl/patches/*.patch
-git -C ../verl-qwen4 apply --whitespace=error-all "$PWD"/examples/qwen4_rl/patches/*.patch
+branch=publish/qwen4-ascend-rl-pd
+git clone --branch "$branch" --single-branch https://github.com/zpl1n/verl.git ../verl-qwen4
+git -C ../verl-qwen4 checkout --detach f97dc2ebb19ab3e7689f08c2984ec96cb0f99962
+git -C ../verl-qwen4 submodule update --init recipe
+
+git clone --branch "$branch" --single-branch https://github.com/zpl1n/sglang.git ../sglang
+git -C ../sglang checkout --detach fb08255eff4d8730d3fffe677a6cda4ba9ff1e4d
 ```
+
+训练还需在 `../FSDPTurbo` 准备 [Ascend/FSDPTurbo](https://gitcode.com/Ascend/FSDPTurbo) 的 `c39973e8d6ed9090dccdd2c4e11a66eee53f7fae` 版本。运行 `--check-sources` 会核对源码目录、远端 URL 和提交号。可以保留上游 `origin`，将 fork 添加为另一个远端。检查过程只读，`modified` 表示有本地改动。
 
 ```bash
 python3 examples/qwen4_rl/launch.py --check-sources
@@ -72,7 +77,7 @@ python3 "$a5" pd-train --image "$SGLANG_IMAGE" --model "$MODEL" --run
 
 ### 自定义训练任务
 
-[launch.py](launch.py) 复用 `verl-qwen4/examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh`，优先导入打过补丁的 verl。默认单机 8 卡、生成 TP4、PP1、训练 2 步。默认 [SWE ReAct](../quickstart/training/task_config_react.yaml) 需 veFaaS 和匹配的 Uni-Agent parquet。也可用 `--smoke-dir` 传入上述短任务的目录。SGLang 从完整 checkpoint 加载冻结表并开启 `enable_fp32_lm_head`。vLLM 沿用上游 `dummy` 和首次同步恢复冻结表的逻辑。
+[launch.py](launch.py) 复用 `verl-qwen4/examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh`，优先导入锁定的 verl。默认单机 8 卡、生成 TP4、PP1、训练 2 步。默认 [SWE ReAct](../quickstart/training/task_config_react.yaml) 需 veFaaS 和匹配的 Uni-Agent parquet。也可用 `--smoke-dir` 传入上述短任务的目录。SGLang 从完整 checkpoint 加载冻结表并开启 `enable_fp32_lm_head`。vLLM 沿用上游 `dummy` 和首次同步恢复冻结表的逻辑。
 
 ```bash
 python3 examples/qwen4_rl/launch.py --run --backend sglang \
@@ -81,19 +86,13 @@ python3 examples/qwen4_rl/launch.py --run --backend sglang \
 
 直接使用 `--run --pd` 时，需设置本机可达的 `SGLANG_HOST_IP` 和可读的 `MC_TENT_CONF`，保持物理卡 0–7 顺序。容器入口按本机地址生成 TENT 配置。仅开放实验性的单机 1P4 + 1D4、DP1、PP1。
 
-## #9338 与锁定版 verl 的差异
+## verl 版本选择
 
-根据 Git 对象重新计算，`769b3e60` 到 PR 的共同基线 `fd999d4a` 有 110 个提交。PR 本身有 19 个提交、22 个文件、增加 915 行、删除 127 行。直接比较子模块和 PR 头涉及 923 个文件。Linux 和 Windows 上直接 `git apply --check` 均有 12 个文件失败，其中 6 个找不到原路径、6 个上下文不匹配。可在工作目录中复核。
+原始子模块 `769b3e60` 与 #9338 的基线存在包结构和训练接口差异。Qwen4 发布版基于 #9338 的 `b7288f3c`，开发和训练时应使用上方锁定的 fork 提交。
 
-```bash
-git -C verl-qwen4 diff --stat fd999d4a b7288f3c
-git -C verl-qwen4 diff --shortstat 769b3e60 b7288f3c
-git -C verl-qwen4 diff fd999d4a b7288f3c | git -C uni-agent/verl apply --check -
-```
+[包重排 #8978](https://github.com/verl-project/verl/pull/8978) 涉及 `utils`、`tools` 和 rollout 引擎路径。现有 `uni_agent/_verl_compat.py` 按需选择两个布局，缺少传递依赖时原样报错。若要回移到原始子模块，按下表拆分，不宜整体 cherry-pick。
 
-[包重排 #8978](https://github.com/verl-project/verl/pull/8978) 涉及 `utils`、`tools` 和 rollout 引擎路径。现有 `uni_agent/_verl_compat.py` 按需选择两个布局，缺少传递依赖时原样报错。训练先使用独立 PR 副本。若要回移到原始子模块，按下表拆分，不宜整体 cherry-pick。
-
-| 顺序 | 目标文件和函数（以 PR 目录为准） | 必须保留的行为 |
+| 顺序 | 目标文件和函数（相对锁定的 verl 仓库） | 必须保留的行为 |
 | --- | --- | --- |
 | 1 | `verl/workers/engine/fsdp/fsdp_turbo_impl.py` 的 `prepare_model_inputs`、`_get_per_tensor_param` | 已有 [#8825](https://github.com/verl-project/verl/pull/8825) 的 vLLM 加载器，先带入 [#9126](https://github.com/verl-project/verl/pull/9126) 的 HF 导出和 [#9102](https://github.com/verl-project/verl/pull/9102) 的 FSDP-Turbo R3。校验路由和 packed token 的 offsets 一致，CP 切片和补齐使用相同位置。 |
 | 2 | `transformer_impl.py::_init_language_model`、`fsdp_turbo_impl.py::_build_module`、`_init_language_model`、`_get_hf_export_per_tensor_param` | 使用注册的 `qwen4_moe` 和 `load_frozen_vocab_model`。冻结 Host VP 的 n-gram 表，投影、门和卷积仍训练。常规刷新跳过冻结表，独立 HF 导出包含它。暂不引入训练词表的 #9281。 |
@@ -106,25 +105,25 @@ git -C verl-qwen4 diff fd999d4a b7288f3c | git -C uni-agent/verl apply --check -
 
 1. `uni_agent/gateway/session/codec.py::MessageCodec` 与 [Qwen4ContinuousTokenBuilder](../../uni_agent/gateway/session/qwen4.py) 按原始 token ID 处理思考段、控制符和工具参数。增量拼接保留已采样 ID、工具 call ID 和并行结果顺序。显式选择 `multi_turn.format=qwen4`。
 2. `uni_agent/framework/entry.py::build_agent_framework` 读取 HF 配置。`framework.py::_align_qwen4_routed_experts` 在写入 TransferQueue 前校验 Qwen4 R3 训练样本的整数类型、层数、top-k 和时间维度。最后一个 token 尚未预测下一个 token 时补 `-1`。全掩码样本没有路由时也保留该列，防止批量合并丢失有效路由。
-3. [IPC 补丁](patches/verl-sglang-qwen4-ipc.patch) 在 `sglang_rollout.py::ServerAdapter._update_qwen4_ipc` 避开进程外 HTTP 客户端缺少的 `Engine.serialize_tensors_per_rank` 及服务端 `get_parallel()` 上下文。每个 TP 组聚合句柄，等待 HTTP 确认并同步错误，刷新完成才发布版本。只覆盖非量化、无 LoRA/MTP、PP1、DP1、等宽 TP 的 NPU Qwen4 全量更新。真实 HCCL、NPU IPC 和失败恢复待验。两个版本发布 RPC 不具备原子回滚能力。
-4. [生命周期补丁](patches/verl-sglang-pd-lifecycle.patch) 在 `SGLangPDReplica.abort_all_requests` 先停 P，再停所有 D。`resume_generation` 等 D 全部恢复才开放 P，暂停失败需重新暂停。
-5. [路由补丁](patches/verl-sglang-pd-routes.patch) 在 `SGLangHttpServer._generate_disaggregated` 等待放行，`generate` 返回 P 的专家 ID。`join_pd_outputs` 校验派发和两端版本，按 `prompt_len + output_len - 1` 拼接。**首个生成 token 和它的 logprob 已在 D 返回值中**，只需补回 P 路由，重复拼接 token 会破坏训练对齐。
-6. [拓扑补丁](patches/verl-sglang-npu-topology.patch) 为显式开启的 Qwen4 NPU PD 启动分配两组物理卡，检查节点、TP/DP/PP、网络和设备序号。Ray 回调线程的当前设备可能默认为 0，不能据此判断训练进程的设备。
-7. [跟踪补丁](patches/verl-sglang-trace.patch) 记录 FSDP-Turbo 每次切换 eval/train 后首个 packed 输入的路由形状。[Ray 补丁](patches/verl-ray-env.patch) 在 `ray.init` 前解析 `oc.env`，把实际模块路径、跟踪开关和 PD 网络变量传给 worker。
-8. [MoE 统计补丁](patches/verl-moe-metrics.patch) 按每条提示词的实际长度提取 V1 右补齐批次的响应路由，跳过末尾未送回模型的 token。有效位置的非法专家编号仍会触发告警。此改动仅影响指标计算。
+3. [权重刷新](https://github.com/zpl1n/verl/blob/f97dc2ebb19ab3e7689f08c2984ec96cb0f99962/verl/workers/rollout/sglang/sglang_rollout.py) 在 `sglang_rollout.py::ServerAdapter._update_qwen4_ipc` 避开进程外 HTTP 客户端缺少的 `Engine.serialize_tensors_per_rank` 及服务端 `get_parallel()` 上下文。每个 TP 组聚合句柄，等待 HTTP 确认并同步错误，刷新完成才发布版本。只覆盖非量化、无 LoRA/MTP、PP1、DP1、等宽 TP 的 NPU Qwen4 全量更新。已验证双端版本刷新，故障恢复还需单独测试。两个版本发布 RPC 不具备原子回滚能力。
+4. [服务暂停与恢复](https://github.com/zpl1n/verl/blob/f97dc2ebb19ab3e7689f08c2984ec96cb0f99962/verl/workers/rollout/sglang/sglang_pd_replica.py) 在 `SGLangPDReplica.abort_all_requests` 先停 P，再停所有 D。`resume_generation` 等 D 全部恢复才开放 P，暂停失败需重新暂停。
+5. [R3 路由拼接](https://github.com/zpl1n/verl/blob/f97dc2ebb19ab3e7689f08c2984ec96cb0f99962/verl/workers/rollout/sglang/utils/pd_routes.py) 在 `SGLangHttpServer._generate_disaggregated` 等待放行，`generate` 返回 P 的专家 ID。`join_pd_outputs` 校验派发和两端版本，按 `prompt_len + output_len - 1` 拼接。**首个生成 token 和它的 logprob 已在 D 返回值中**，只需补回 P 路由，重复拼接 token 会破坏训练对齐。
+6. [NPU 拓扑](https://github.com/zpl1n/verl/blob/f97dc2ebb19ab3e7689f08c2984ec96cb0f99962/verl/workers/rollout/sglang/sglang_pd_replica.py) 为显式开启的 Qwen4 NPU PD 启动分配两组物理卡，检查节点、TP/DP/PP、网络和设备序号。Ray 回调线程的当前设备可能默认为 0，不能据此判断训练进程的设备。
+7. [回放日志](https://github.com/zpl1n/verl/blob/f97dc2ebb19ab3e7689f08c2984ec96cb0f99962/verl/workers/engine/fsdp/fsdp_turbo_impl.py) 记录 FSDP-Turbo 每次切换 eval/train 后首个 packed 输入的路由形状。[Ray 初始化](https://github.com/zpl1n/verl/blob/f97dc2ebb19ab3e7689f08c2984ec96cb0f99962/verl/trainer/main_ppo.py) 在 `ray.init` 前解析 `oc.env`，把实际模块路径、跟踪开关和 PD 网络变量传给 worker。
+8. [MoE 统计](https://github.com/zpl1n/verl/blob/f97dc2ebb19ab3e7689f08c2984ec96cb0f99962/verl/trainer/ppo/metric_utils.py) 按每条提示词的实际长度提取 V1 右补齐批次的响应路由，跳过末尾未送回模型的 token。有效位置的非法专家编号仍会触发告警。此改动仅影响指标计算。
 
 ## SGLang PD 与两代 NPU 的缺口
 
-在 [对应版本的 SGLang](https://github.com/sgl-project/sglang/tree/c3050b9fd26f4f1b248f194aee74b419c0e69e4b/python/sglang/srt) 下沿 `python/sglang/srt` 跟踪。P 和 D 使用同一组 bootstrap host、port 和随机 room。KV、模型运行状态、首 token 元数据和 RL 路由有不同的传输路径，必须分别校验。
+在 [对应版本的 SGLang](https://github.com/zpl1n/sglang/tree/fb08255eff4d8730d3fffe677a6cda4ba9ff1e4d/python/sglang/srt) 下沿 `python/sglang/srt` 跟踪。P 和 D 使用同一组 bootstrap host、port 和随机 room。KV、模型运行状态、首 token 元数据和 RL 路由有不同的传输路径，必须分别校验。
 
 | 对象 | 代码位置 | 检查方法 |
 | --- | --- | --- |
 | KV 页及跨请求状态 | `mem_cache/static_kv_storage.py::_static_state_entries`、`mem_cache/memory_pool.py::_iter_transfer_state_entries`、`disaggregation/utils.py::setup_state_kv_args` | 比较 P/D 的层与 buffer 顺序、页大小、dtype、条目数。`MAMBA` 覆盖 GDN 和 PLE 所需的历史状态。每个请求的卷积、n-gram 历史与训练时冻结的词表权重分开验证。 |
 | QSA 未完成压缩的状态 | `mem_cache/qsa_kv_pool.py::get_qsa_pending_state_buf_infos`、`disaggregation/decode.py::state_transfer_payloads` | `QSA_PENDING` 保存请求对应的 K 和 RoPE 位置环形缓冲，覆盖压缩边界前后及部分尾块。 |
 | QSA 已压缩状态 | `get_qsa_compressed_state_buf_infos`、`disaggregation/mooncake/conn.py::maybe_send_extra` | `QSA_COMPRESSED` 按 KV 页索引。两类 QSA 都要求索引精确匹配，不允许静默截短或按普通 K/V 对半分。 |
-| 首 token 和采样元数据 | `disaggregation/prefill.py::_send_kv`、`disaggregation/decode.py::_commit_transfer_to_req` | 比较短答、长答和首 token 即结束的采样 ID、logprob。专家路由另走 P/D 返回值，参考 [SGLang 路由测试](https://github.com/sgl-project/sglang/blob/c3050b9fd26f4f1b248f194aee74b419c0e69e4b/test/registered/unit/disaggregation/test_pd_decode_routed_experts.py)。 |
+| 首 token 和采样元数据 | `disaggregation/prefill.py::_send_kv`、`disaggregation/decode.py::_commit_transfer_to_req` | 比较短答、长答和首 token 即结束的采样 ID、logprob。专家路由另走 P/D 返回值，参考 [SGLang 路由测试](https://github.com/zpl1n/sglang/blob/fb08255eff4d8730d3fffe677a6cda4ba9ff1e4d/test/registered/unit/disaggregation/test_pd_decode_routed_experts.py)。 |
 
-[上游 PD 文档](https://github.com/sgl-project/sglang/blob/c3050b9fd26f4f1b248f194aee74b419c0e69e4b/docs/docs/advanced_features/pd_disaggregation.mdx) 描述了两种设备可用的传输组件。下列两种 MemFabric 配置仍需分别实测。公开模型推理和通用 NPU PD 用例不能证明 Qwen4 多轮 RL 正确。
+[SGLang PD 文档](https://github.com/zpl1n/sglang/blob/fb08255eff4d8730d3fffe677a6cda4ba9ff1e4d/docs/docs/advanced_features/pd_disaggregation.mdx) 描述了两种设备可用的传输组件。下列两种 MemFabric 配置仍需分别实测。公开模型推理和通用 NPU PD 用例不能证明 Qwen4 多轮 RL 正确。
 
 | 环境 | 首轮通信选择 | 待补齐的证据 |
 | --- | --- | --- |
@@ -151,7 +150,7 @@ python3 examples/qwen4_rl/probe_pd.py \
 
 ## CPU 回归
 
-使用开发环境，在 Uni-Agent 仓执行。`QWEN4_TOKENIZER_PATH` 指向已审阅的模型分词器快照，缺少时会跳过原生一致性测试。`VERL_QWEN4_ROOT` 指定 PR 目录，用于 Bash 参数展开和 Hydra 合成。测试会拦截训练命令。
+使用开发环境，在 Uni-Agent 仓执行。`QWEN4_TOKENIZER_PATH` 指向已审阅的模型分词器快照，缺少时会跳过原生一致性测试。`VERL_QWEN4_ROOT` 指定锁定的 verl 目录，用于 Bash 参数展开和 Hydra 合成。测试会拦截训练命令。
 
 ```bash
 export VERL_QWEN4_ROOT="$PWD/../verl-qwen4"
@@ -163,8 +162,12 @@ for v in "$PWD/verl" "$VERL_QWEN4_ROOT"; do
     tests/uni_agent/framework/test_qwen4_routes_on_cpu.py
 done
 UA_TEST_RAY_INIT=1 PYTHONPATH="$VERL_QWEN4_ROOT:$PWD" python3 -m pytest -q tests/uni_agent/test_qwen4_launch.py
+# 在各自仓库运行后端单元测试。verl 的异步测试依赖 pytest-asyncio。
+(cd ../sglang && PYTHONPATH="$PWD/python" python3 -m pytest -q --noconftest \
+  test/registered/unit/hardware_backend/npu/test_ascend_gdn_backend.py)
 cd "$VERL_QWEN4_ROOT"
-python3 -m pytest -q --noconftest tests/workers/engine/test_qwen4_r3_trace_on_cpu.py \
+python3 -m pytest -q --noconftest tests/trainer/ppo/test_rollout_moe_lb_metrics_on_cpu.py \
+  tests/workers/engine/test_qwen4_r3_trace_on_cpu.py \
   tests/workers/rollout/test_sglang_{npu_pd,pd_lifecycle}_on_cpu.py \
   tests/workers/rollout/rollout_sglang/test_{sglang_pd_routes,qwen4_ipc}_on_cpu.py \
   tests/workers/rollout/rollout_sglang/test_sglang_score_centering_on_cpu.py

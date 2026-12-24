@@ -97,26 +97,49 @@ def test_run_uses_side_checkout_and_explicit_inputs(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("backend", ["sglang", "vllm"])
-def test_only_sglang_needs_ascend_gdn_patch(tmp_path, monkeypatch, backend):
-    (tmp_path / "sources.lock.json").write_text("{}")
+def test_only_check_repositories_for_selected_backend(tmp_path, monkeypatch, backend):
+    lock = {
+        "verl-qwen4": {"url": "https://github.com/example/verl.git", "revision": "a" * 40},
+        "sglang": {"url": "https://github.com/example/sglang.git", "revision": "b" * 40},
+    }
+    (tmp_path / "sources.lock.json").write_text(json.dumps(lock))
     monkeypatch.setattr(launch, "HERE", tmp_path)
-    calls = Mock()
-    monkeypatch.setattr(launch, "git", calls)
-    launch.check_sources(tmp_path, backend=backend)
-    gdn = tmp_path / "patches/sglang/ascend-gdn-state.patch"
-    checks = [c.args for c in calls.call_args_list if c.args[0] == tmp_path / "sglang"]
-    expected = [(tmp_path / "sglang", "apply", "--reverse", "--check", str(gdn))]
-    assert checks == (expected if backend == "sglang" else [])
+    checked = []
+
+    def git(repo, *args):
+        if args == ("rev-parse", "--show-toplevel"):
+            return str(repo)
+        if args == ("rev-parse", "HEAD"):
+            checked.append(repo.name)
+            return lock[repo.name]["revision"]
+        assert args[0] == "config"
+        fork = lock[repo.name]["url"].replace("https://github.com/", "git@github.com:")
+        return f"remote.origin.url https://github.com/upstream/repo.git\nremote.fork.url {fork}"
+
+    monkeypatch.setattr(launch, "git", git)
+    launch.check_sources(tmp_path, backend=backend, report_status=False)
+    assert checked == (["verl-qwen4", "sglang"] if backend == "sglang" else ["verl-qwen4"])
+
+
+def test_sglang_requires_a_pinned_checkout(tmp_path, monkeypatch):
+    (tmp_path / "sources.lock.json").write_text('{"verl-qwen4": {}}')
+    monkeypatch.setattr(launch, "HERE", tmp_path)
+    with pytest.raises(ValueError, match="Missing source pins: sglang"):
+        launch.check_sources(tmp_path)
 
 
 @pytest.mark.parametrize("report_status", [True, False])
-def test_source_check_rejects_wrong_head(tmp_path, monkeypatch, report_status):
+@pytest.mark.parametrize("mismatch", ["revision", "url"])
+def test_source_check_rejects_wrong_checkout(tmp_path, monkeypatch, report_status, mismatch):
     spec = {"url": "https://example.org/repo.git", "revision": "a" * 40}
-    (tmp_path / "sources.lock.json").write_text(json.dumps({"sglang": spec}))
+    (tmp_path / "sources.lock.json").write_text(json.dumps({"verl-qwen4": spec}))
     monkeypatch.setattr(launch, "HERE", tmp_path)
-    monkeypatch.setattr(launch, "git", Mock(side_effect=[str(tmp_path / "sglang"), "b" * 40, spec["url"], ""]))
-    with pytest.raises(ValueError, match="sglang expected"):
-        launch.check_sources(tmp_path, check_patches=False, report_status=report_status)
+    head = "b" * 40 if mismatch == "revision" else spec["revision"]
+    url = "https://example.org/other" if mismatch == "url" else spec["url"]
+    replies = [str(tmp_path / "verl-qwen4"), head, f"remote.origin.url {url}", ""]
+    monkeypatch.setattr(launch, "git", Mock(side_effect=replies))
+    with pytest.raises(ValueError, match="verl-qwen4 expected"):
+        launch.check_sources(tmp_path, backend="vllm", report_status=report_status)
     assert any(c.args[1] == "status" for c in launch.git.call_args_list) == report_status
 
 
@@ -181,7 +204,7 @@ export HF_MODEL_PATH=. train_path=train test_path=test
     assert runner.runner_kwargs.task_config_path == str(task)
 
     if smoke and os.getenv("UA_TEST_RAY_INIT") == "1":
-        # Run in the A5 CPU container with the patched PR and Ray installed.
+        # Run in the CPU container with the pinned verl checkout and Ray installed.
         from verl.trainer import main_ppo
 
         class ReachedRayInit(Exception):
