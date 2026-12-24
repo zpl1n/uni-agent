@@ -2,6 +2,12 @@
 
 本目录提供 GRPO 配置、版本检查、SGLang PD 对照工具和适配 [verl #9338](https://github.com/verl-project/verl/pull/9338) 的六个补丁。首轮范围为单机、文本工具调用、BF16、冻结 Host VP 词表、R3 专家路由回放。默认用 SGLang 生成、FSDP-Turbo 训练，vLLM-Ascend 用于对照。
 
+## 延长训练
+
+默认运行两步。给 `a5.py` 的 `pd-train`、`sglang` 或 `vllm` 增加 `--steps 50`，容器会生成 800 条独立训练题，每题采样两次。使用 `launch.py --smoke-dir` 直接启动时，先用 `smoke_data.py --train-rows 800` 准备数据，再传入相同的 `--steps 50`。
+
+验收按单次运行核对每步指标、50 批会话、R3 的训练和评估回放，以及 SGLang 两端从 0 到 50 的权重版本。报告单列零梯度步。短任务关闭存盘，遇到其他任务让卡后将从头重试，不合并不同运行的步数。训练奖励可用于排查稳定性，不能替代独立验证集上的收敛评估。
+
 ## 已验证范围
 
 在 Uni-Agent 单轮文本任务上，以下三种 FSDP-Turbo 组合均完成两步 GRPO。每步有 16 个输入和 32 个成功输出，失败会话、失败 UID、未完成任务及轨迹版本滞后均为零。

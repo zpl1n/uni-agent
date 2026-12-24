@@ -95,6 +95,7 @@ def docker_command(args, result):
     else:
         cmd += ["--cpus", "4", "--memory", "20g"]
     cmd.extend([args.image, "-c", 'exec python3 examples/qwen4_rl/container/job.py "$@"', "--", args.stage])
+    cmd.append(str(args.steps))
     return cmd
 
 
@@ -106,12 +107,15 @@ def main():
     )
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, default=WORKSPACE)
+    parser.add_argument("--steps", type=int, default=2, help="synchronous GRPO updates for training stages")
     parser.add_argument("--watch-until", type=datetime.fromisoformat, help="run when idle until this ISO time")
     parser.add_argument(
         "--run", action="store_true", help="execute in an allocated time slot, otherwise print the command"
     )
     parser.add_argument("--image", required=True, help="trusted image with a Bash entrypoint and backend dependencies")
     args = parser.parse_args()
+    if args.steps < 1 or (args.steps != 2 and args.stage not in {"sglang", "vllm", "pd-train"}):
+        parser.error("--steps must be positive and applies only to training stages")
     args.workspace, args.model = args.workspace.resolve(), args.model.resolve()
     if not (args.model / "model.safetensors.index.json").is_file():
         parser.error(f"No indexed model at {args.model}")
@@ -166,7 +170,7 @@ def run_once(args, deadline=None):
     (result / "job-exit-code").write_text(str(job.returncode) + "\n")
     issues = []
     if live and args.stage != "pd-service":
-        summary = verify(result / "console.log", args.stage)
+        summary = verify(result / "console.log", args.stage, args.steps)
         issues = summary["issues"]
         if job.returncode:
             issues.append(f"Container exited with code {job.returncode}")

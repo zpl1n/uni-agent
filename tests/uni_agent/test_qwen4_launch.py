@@ -39,6 +39,16 @@ def test_smoke_preview_and_pd_opt_in(monkeypatch, capsys):
     assert "train.parquet" in preview and "val.parquet" in preview
 
 
+def test_smoke_steps_override_and_validation(monkeypatch, capsys):
+    argv = ["launch.py", "--smoke-dir", "demo", "--pd", "--steps"]
+    monkeypatch.setattr(sys, "argv", [*argv, "50"])
+    launch.main()
+    assert "TOTAL_TRAINING_STEPS=50" in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", [*argv, "0"])
+    with pytest.raises(SystemExit):
+        launch.main()
+
+
 def test_smoke_dir_does_not_hide_other_data(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["launch.py", "--smoke-dir", "other", "--train", "data.parquet"])
     with pytest.raises(SystemExit, match="2"):

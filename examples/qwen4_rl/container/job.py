@@ -1,4 +1,4 @@
-"""Container entry point for preflight, two-step Uni-Agent and standalone PD checks."""
+"""Container entry point for preflight, synchronous Uni-Agent training and standalone PD checks."""
 
 import json
 import os
@@ -32,7 +32,9 @@ def run_preflight(backend, options):
             time.sleep(10)
 
 
-def main(stage):
+def main(stage, steps=2):
+    if steps < 1:
+        raise ValueError("Expected a positive number of training steps")
     if stage not in {"check-vllm", "check-sglang", "check-kernel", "vllm", "sglang", "pd-service", "pd-train"}:
         raise ValueError(stage)
     backend = "vllm" if stage.endswith("vllm") else "sglang"
@@ -81,7 +83,7 @@ def main(stage):
             )
             if live:
                 return
-    run(EXAMPLE / "smoke_data.py", "--output-dir", OUT / "smoke")
+    run(EXAMPLE / "smoke_data.py", "--output-dir", OUT / "smoke", "--train-rows", 16 * steps)
     args = [
         EXAMPLE / "launch.py",
         "--run" if live else "--render-config",
@@ -92,6 +94,8 @@ def main(stage):
         "/model",
         "--smoke-dir",
         OUT / "smoke",
+        "--steps",
+        str(steps),
     ]
     run(*args, *(["--pd"] if stage == "pd-train" else []))
     if stage == "check-sglang":
@@ -100,4 +104,4 @@ def main(stage):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 2)

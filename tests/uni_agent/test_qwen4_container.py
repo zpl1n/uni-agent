@@ -34,7 +34,7 @@ def test_rejects_partial_or_unhealthy_allocations():
 
 @pytest.mark.parametrize("stage", ["check-sglang", "check-vllm", "check-kernel"])
 def test_no_devices_or_network_for_preflight(stage):
-    args = SimpleNamespace(stage=stage, image="example-image", workspace="/wk", model="/weights")
+    args = SimpleNamespace(stage=stage, image="example-image", workspace="/wk", model="/weights", steps=2)
     cmd = a5.docker_command(args, Path("/wk/results/1"))
     assert "--device" not in cmd and "--privileged" not in cmd
     assert cmd[cmd.index("--network") + 1] == "none"
@@ -46,8 +46,9 @@ def test_no_devices_or_network_for_preflight(stage):
 @pytest.mark.parametrize("stage", ["sglang", "pd-service", "pd-train"])
 def test_sglang_jobs_use_selected_image_and_devices(monkeypatch, stage):
     monkeypatch.setattr(a5, "devices", lambda: ["--device", "/dev/davinci0"])
-    args = SimpleNamespace(stage=stage, image="example-image", workspace="/wk", model="/weights")
+    args = SimpleNamespace(stage=stage, image="example-image", workspace="/wk", model="/weights", steps=50 if stage == "pd-train" else 2)
     cmd = a5.docker_command(args, Path("/wk/results/1"))
+    assert cmd[-2:] == [stage, str(args.steps)]
     assert "example-image" in cmd
     assert "--device" in cmd and "--privileged" not in cmd
 
@@ -160,17 +161,29 @@ def test_check_ple_headers(tmp_path):
         preflight.check_checkpoint(tmp_path)
 
 
-def test_step_verification_rejects_stale_weights_and_missing_decode(tmp_path):
+def test_long_job_sizes_data_and_launcher_together(tmp_path, monkeypatch):
+    run = Mock()
+    monkeypatch.setattr(job, "run", run)
+    monkeypatch.setattr(job, "OUT", tmp_path)
+    monkeypatch.setattr(job.os, "environ", {})
+    job.main("sglang", 50)
+    data, launch = [call.args for call in run.call_args_list[-2:]]
+    assert data[data.index("--train-rows") + 1] == 800
+    assert launch[launch.index("--steps") + 1] == "50"
+
+
+@pytest.mark.parametrize("count", [2, 50])
+def test_step_verification_rejects_stale_weights_and_missing_decode(tmp_path, count):
     log = tmp_path / "console.log"
-    evidence = 2 * [
+    evidence = count * [
         f"UA_QWEN4_TRACE event=r3 rank=0 phase={phase} rows=90 layers=40 topk=8 pad=0" for phase in ("eval", "train")
     ]
     evidence.extend(
         f"UA_QWEN4_TRACE event=ipc role={role} replica=0 version={v} buckets=4 leader_bytes=200"
         for role in ("prefill", "decode")
-        for v in range(3)
+        for v in range(count + 1)
     )
-    for step in (1, 2):
+    for step in range(1, count + 1):
         evidence.append(
             "generate_sequences summary: num_input_prompts=16 num_success_sessions=32 num_failed_sessions=0 "
             "num_success_outputs=32 num_unfinished_episodes=0 num_failed_uids=0 failure_reasons=[]"
@@ -179,7 +192,8 @@ def test_step_verification_rejects_stale_weights_and_missing_decode(tmp_path):
             "training/global_step": step,
             "rollout/moe/routed_experts_found": 1,
             "rollout/moe/routed_expert_assignments": 320,
-            "actor/grad_norm": 0.3,
+            "actor/grad_norm": 0.3 if step != count else 0.0,
+            "critic/rewards/mean": 0.5,
             "actor/loss": 0.15,
             "timing_s/update_actor": 8,
             "timing_s/update_weights": 0.9,
@@ -189,21 +203,37 @@ def test_step_verification_rejects_stale_weights_and_missing_decode(tmp_path):
                 fields[f"training/off_policy/{stat}/{key}"] = f"np.float64({int(stat == 'trajectory_spans')}.0)"
         evidence.append(f"step:{step} - " + " - ".join(f"{k}:{v}" for k, v in fields.items()))
     log.write_text("\n".join(evidence))
-    assert not verify(log, "pd-train")["issues"]
+
+    def check():
+        return verify(log, "pd-train", count)
+
+    result = check()
+    assert not result["issues"]
+    assert result["zero_gradient_steps"] == [count]
+    assert result["steps"][count]["critic/rewards/mean"] == 0.5
+    assert len(result["ipc"]) == 2 * (count + 1)
+    if count == 50:
+        assert verify(log, "pd-train")["issues"]
+        log.write_text(
+            "\n".join(evidence).replace("role=decode replica=0 version=50 ", "role=decode replica=0 version=49 ")
+        )
+        assert any("decode replica 0 v50" in item for item in check()["issues"])
+        log.write_text("\n".join(evidence[:-1]))
+        assert "Missing step 50" in check()["issues"]
     log.write_text("\n".join(evidence).replace("num_failed_sessions=0", "num_failed_sessions=1", 1))
-    assert any("num_failed_sessions" in item for item in verify(log, "pd-train")["issues"])
+    assert any("num_failed_sessions" in item for item in check()["issues"])
     log.write_text("\n".join(evidence).replace("generate_sequences summary:", "", 1))
-    assert any("two rollout summaries" in item for item in verify(log, "pd-train")["issues"])
+    assert any("rollout summaries" in item for item in check()["issues"])
     log.write_text("\n".join(evidence))
     log.write_text(
         log.read_text()
         .replace("role=decode", "role=prefill")
         .replace("staleness/max:np.float64(0.0)", "staleness/max:1")
     )
-    issues = verify(log, "pd-train")["issues"]
+    issues = check()["issues"]
     assert any("decode" in s for s in issues)
     assert any("staleness" in s for s in issues)
     log.write_text("\n".join(evidence[1:]) + "\nUA_QWEN4_TRACE event=ipc role=decode")
-    issues = verify(log, "pd-train")["issues"]
-    assert any("two R3 eval" in s for s in issues)
+    issues = check()["issues"]
+    assert any("R3 eval" in s for s in issues)
     assert "Incomplete ipc trace" in issues

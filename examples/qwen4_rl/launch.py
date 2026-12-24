@@ -157,11 +157,14 @@ def main():
     parser.add_argument("--backend", choices=("sglang", "vllm"), default="sglang")
     parser.add_argument("--task-config", type=Path)
     parser.add_argument("--smoke-dir", type=Path, help="use task.yaml and both Parquet splits from smoke_data.py")
+    parser.add_argument("--steps", type=int, help="number of synchronous updates (default 2)")
     parser.add_argument("--model", type=Path, help="trusted Qwen4-35B-A3B checkpoint directory")
     parser.add_argument("--train", type=Path, help="agent training parquet")
     parser.add_argument("--val", type=Path, help="agent validation parquet")
     parser.add_argument("--pd", action="store_true", help="experimental 1P4 + 1D4 on eight dedicated Ascend devices")
     args = parser.parse_args()
+    if args.steps is not None and args.steps < 1:
+        parser.error("--steps must be positive")
     workspace = args.workspace.resolve()
     if args.smoke_dir:
         if args.train or args.val or args.task_config:
@@ -194,7 +197,7 @@ def main():
     env = {
         "PYTHONPATH": os.pathsep.join(paths),
         "EXPERIMENT_NAME": os.getenv("EXPERIMENT_NAME", f"uni-agent-qwen4-{args.backend}" + ("-pd" if args.pd else "")),
-        "TOTAL_TRAINING_STEPS": os.getenv("TOTAL_TRAINING_STEPS", "2"),
+        "TOTAL_TRAINING_STEPS": str(args.steps or os.getenv("TOTAL_TRAINING_STEPS", "2")),
         "VAL_BEFORE_TRAIN": os.getenv("VAL_BEFORE_TRAIN", "False"),
         "TRUST_REMOTE_CODE": "True",
         "GEN_PP": "1",
@@ -209,7 +212,7 @@ def main():
             PPO_MINI_BATCH_SIZE="16",
             SAVE_FREQ="-1",
             TEST_FREQ="-1",
-            TOTAL_TRAINING_STEPS="2",
+            TOTAL_TRAINING_STEPS=str(args.steps or 2),
         )
     if args.pd:
         env.update({key: os.getenv(key, value) for key, value in PD_ENV.items()})

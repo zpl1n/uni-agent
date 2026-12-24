@@ -1,4 +1,4 @@
-"""Validate two synchronous Qwen4 updates from the actual verl console log."""
+"""Validate synchronous Qwen4 updates from the actual verl console log."""
 
 import math
 import re
@@ -29,8 +29,11 @@ def _metrics(line):
     return fields
 
 
-def verify(log, stage):
+def verify(log, stage, expected_steps=2):
     """Require evidence of rollout routing and weight publication. Never infer success from exit status alone."""
+    if expected_steps < 1:
+        raise ValueError("expected_steps must be positive")
+    expected_ids = range(1, expected_steps + 1)
     steps = {}
     published = set()
     phases = Counter()
@@ -48,8 +51,13 @@ def verify(log, stage):
                         issues.append(f"Rollout batch {len(batches)} expected {key}={expected}, saw {batch.get(key)}")
             if "training/global_step:" in line:
                 fields = _metrics(line)
-                if fields.get("training/global_step") in (1, 2):
-                    steps[int(fields["training/global_step"])] = fields
+                step = fields.get("training/global_step")
+                if step in expected_ids:
+                    if step in steps:
+                        issues.append(f"Duplicate training step {int(step)}")
+                    steps[int(step)] = fields
+                else:
+                    issues.append(f"Unexpected training step {step}")
             if trace := TRACE.search(line):
                 detail = dict(re.findall(r"(\w+)=(\w+)", trace.group(2)))
                 try:
@@ -60,10 +68,10 @@ def verify(log, stage):
                         published.add((detail["role"], int(detail["replica"]), int(detail["version"])))
                 except (KeyError, ValueError):
                     issues.append(f"Incomplete {trace.group(1)} trace")
-    if len(batches) != 2:
-        issues.append(f"Expected two rollout summaries, saw {len(batches)}")
+    if len(batches) != expected_steps:
+        issues.append(f"Expected {expected_steps} rollout summaries, saw {len(batches)}")
     kept = {}
-    for step in (1, 2):
+    for step in expected_ids:
         if step not in steps:
             issues.append(f"Missing step {step}")
             continue
@@ -74,6 +82,7 @@ def verify(log, stage):
                 expected[f"training/off_policy/{stat}/{bound}"] = target
         positive = ["timing_s/update_actor", "timing_s/update_weights", "rollout/moe/routed_expert_assignments"]
         finite = ["actor/grad_norm", "actor/loss" if "actor/loss" in fields else "actor/pg_loss"]
+        finite.extend(key for key in ("critic/rewards/mean", "timing_s/step", "timing_s/gen") if key in fields)
         kept[step] = {}
         for key in [*expected, *positive, *finite]:
             value = fields.get(key, math.nan)
@@ -88,14 +97,16 @@ def verify(log, stage):
     if not any(s.get("actor/grad_norm", 0) > 0 for s in kept.values()):
         issues.append("No nonzero actor gradient observed")
     for phase in ("train", "eval"):
-        if phases[phase] < 2:
-            issues.append(f"Expected two R3 {phase} input traces, saw {phases[phase]}")
+        if phases[phase] != expected_steps:
+            issues.append(f"Expected {expected_steps} R3 {phase} input traces, saw {phases[phase]}")
     replicas = {"sglang": [("combined", 0), ("combined", 1)], "pd-train": [("prefill", 0), ("decode", 0)]}
     for role, replica in replicas.get(stage, []):
-        for version in (0, 1, 2):
+        for version in range(expected_steps + 1):
             if (role, replica, version) not in published:
                 issues.append(f"No successful publication for {role} replica {replica} v{version}")
     return {
+        "expected_steps": expected_steps,
+        "zero_gradient_steps": [i for i, s in kept.items() if s.get("actor/grad_norm") == 0],
         "steps": kept,
         "rollout_batches": batches,
         "r3_input_phases": dict(phases),
