@@ -1,12 +1,14 @@
 """Exercise the host-side job guard and verify safetensors without accelerator hardware."""
 
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from examples.qwen4_rl.container import a5, preflight
+from examples.qwen4_rl.container import a5, job, preflight
 from examples.qwen4_rl.container.verify import verify
 
 pytestmark = [pytest.mark.cpu, pytest.mark.level0]
@@ -46,6 +48,37 @@ def test_sglang_jobs_use_selected_image_and_devices(monkeypatch, stage):
     cmd = a5.docker_command(args, Path("/wk/results/1"))
     assert "example-image" in cmd
     assert "--device" in cmd and "--privileged" not in cmd
+
+
+@pytest.mark.parametrize("count, available", [(0, False), (4, True), (8, False), (8, True)])
+def test_preflight_device_visibility(count, available):
+    npu = Mock()
+    npu.device_count.return_value = count
+    npu.is_available.return_value = available
+    npu.get_device_name.side_effect = lambda i: f"NPU {i}"
+    if available and count == 8:
+        assert preflight.check_devices(npu) == [f"NPU {i}" for i in range(8)]
+    else:
+        with pytest.raises(SystemExit) as error:
+            preflight.check_devices(npu)
+        assert error.value.code == 75
+        npu.get_device_name.assert_not_called()
+
+
+@pytest.mark.parametrize("codes,live", [([75, 0], True), ([75, 75, 75], True), ([1], True), ([75], False)])
+def test_only_retry_live_device_preflight(codes, live, monkeypatch):
+    attempt = Mock(side_effect=[subprocess.CalledProcessError(c, "preflight") if c else None for c in codes])
+    sleep = Mock()
+    monkeypatch.setattr(job, "run", attempt)
+    monkeypatch.setattr(job.time, "sleep", sleep)
+    options = ["--devices"] if live else []
+    if codes[-1]:
+        with pytest.raises(subprocess.CalledProcessError):
+            job.run_preflight("sglang", options)
+    else:
+        job.run_preflight("sglang", options)
+    assert attempt.call_count == len(codes)
+    assert sleep.call_count == len(codes) - 1
 
 
 def test_reject_incomplete_kernel_bundle(tmp_path):

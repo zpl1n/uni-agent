@@ -76,13 +76,15 @@ def test_run_uses_side_checkout_and_explicit_inputs(tmp_path, monkeypatch):
     assert call.call_args.args[0][1] == str(tmp_path / "verl-qwen4" / launch.RECIPE)
 
 
-def test_source_check_rejects_wrong_head(tmp_path, monkeypatch):
+@pytest.mark.parametrize("report_status", [True, False])
+def test_source_check_rejects_wrong_head(tmp_path, monkeypatch, report_status):
     spec = {"url": "https://example.org/repo.git", "revision": "a" * 40}
     (tmp_path / "sources.lock.json").write_text(json.dumps({"sglang": spec}))
     monkeypatch.setattr(launch, "HERE", tmp_path)
     monkeypatch.setattr(launch, "git", Mock(side_effect=[str(tmp_path / "sglang"), "b" * 40, spec["url"], ""]))
     with pytest.raises(ValueError, match="sglang expected"):
-        launch.check_sources(tmp_path, check_patches=False)
+        launch.check_sources(tmp_path, check_patches=False, report_status=report_status)
+    assert any(c.args[1] == "status" for c in launch.git.call_args_list) == report_status
 
 
 @pytest.mark.parametrize("backend,pd", [("sglang", False), ("vllm", False), ("sglang", True)])

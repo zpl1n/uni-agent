@@ -5,6 +5,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path("/ua/uni-agent")
@@ -15,6 +16,20 @@ OUT = Path("/results")
 def run(*args):
     print("Running", *args, flush=True)
     subprocess.run([sys.executable, *map(str, args)], cwd=ROOT, check=True)
+
+
+def run_preflight(backend, options):
+    # Device visibility may lag an idle process table. Query from a fresh process
+    # on each attempt because the runtime caches device discovery.
+    for attempt in range(3):
+        try:
+            run(EXAMPLE / "container/preflight.py", "--backend", backend, "--output", OUT, *options)
+            return
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 75 or "--devices" not in options or attempt == 2:
+                raise
+            print("Waiting for NPU visibility before retrying preflight", flush=True)
+            time.sleep(10)
 
 
 def main(stage):
@@ -30,11 +45,11 @@ def main(stage):
         UA_HYDRA_DIR=str(OUT / "hydra"),
         RAY_TMPDIR="/tmp",
     )
-    run(EXAMPLE / "launch.py", "--check-sources")
+    run(EXAMPLE / "launch.py", "--check-sources", *(["--no-status"] if live else []))
     options = ["--devices"] if live else []
     if stage == "check-kernel" or (live and backend == "sglang"):
         options.append("--kernel")
-    run(EXAMPLE / "container/preflight.py", "--backend", backend, "--output", OUT, *options)
+    run_preflight(backend, options)
     if stage == "check-kernel":
         return
     if stage.startswith("pd-") or stage == "check-sglang":
@@ -70,6 +85,7 @@ def main(stage):
     args = [
         EXAMPLE / "launch.py",
         "--run" if live else "--render-config",
+        "--no-status",
         "--backend",
         backend,
         "--model",

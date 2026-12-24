@@ -36,7 +36,7 @@ def git(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
 
 
-def check_sources(workspace, *, check_patches=True):
+def check_sources(workspace, *, check_patches=True, report_status=True):
     """Check individual checkouts, including nested submodules. Never fetch or reset."""
     # A caller may supply a stricter source manifest. The PR base is mandatory by default.
     manifest = HERE / "sources.lock.json"
@@ -62,7 +62,9 @@ def check_sources(workspace, *, check_patches=True):
                 "url"
             ].removesuffix(".git"):
                 errors.append(f"{name} expected origin {spec['url']}")
-            state = "modified" if git(repo, "status", "--porcelain", "--ignore-submodules=all") else "clean"
+            state = ""
+            if report_status:
+                state = "modified" if git(repo, "status", "--porcelain", "--ignore-submodules=all") else "clean"
             print(f"{name:40} {head[:12]} {state}")
         except subprocess.CalledProcessError as exc:
             errors.append(f"{name} failed {exc.cmd[3]} check in {repo}")
@@ -141,6 +143,7 @@ def overrides(backend, task, pd=False, *, smoke=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-status", action="store_true", help="skip informational Git worktree scans")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-sources", action="store_true", help="verify revisions and integration patches only")
     mode.add_argument("--run", action="store_true", help="execute the recipe using a reviewed checkpoint")
@@ -174,7 +177,7 @@ def main():
             parser.error("NPU PD needs physical devices 0..7 in rank order")
     try:
         if args.check_sources or execute:
-            check_sources(workspace)
+            check_sources(workspace, report_status=not args.no_status)
         if args.check_sources:
             return
         extra = overrides(args.backend, task, args.pd, smoke=bool(args.smoke_dir))

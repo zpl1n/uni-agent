@@ -76,6 +76,16 @@ def check_checkpoint(model):
     return dict(tensors=len(seen), shards=len(shards), dtypes=dict(dtypes), ple_matrices=ple)
 
 
+def check_devices(npu):
+    count = npu.device_count()
+    if count != 8 or not npu.is_available():
+        print(f"NPU runtime not ready: visible devices={count}, expected 8 usable devices", flush=True)
+        raise SystemExit(75)
+    names = [npu.get_device_name(i) for i in range(count)]
+    print(f"NPU runtime ready: {names}", flush=True)
+    return names
+
+
 def check_imports(backend, devices):
     modules = [
         "torch",
@@ -110,14 +120,12 @@ def check_imports(backend, devices):
     for module in modules:
         loaded = importlib.import_module(module)
         versions[module] = str(getattr(loaded, "__version__", None) or loaded.__file__)
+        if devices and module == "torch_npu":
+            # QSA imports the operator registry, which probes the SoC immediately.
+            versions["devices"] = check_devices(sys.modules["torch"].npu)
     for module, folder in [("verl", "verl-qwen4"), ("fsdp_turbo", "FSDPTurbo"), ("sglang", "sglang")]:
         if module in modules and not Path(sys.modules[module].__file__).resolve().is_relative_to(Path("/ua") / folder):
             raise RuntimeError(f"Unexpected {module} import path: {sys.modules[module].__file__}")
-    if devices:
-        npu = sys.modules["torch"].npu
-        if not npu.is_available() or npu.device_count() != 8:
-            raise RuntimeError("Expected eight visible NPUs")
-        versions["devices"] = [npu.get_device_name(i) for i in range(8)]
     return versions
 
 
