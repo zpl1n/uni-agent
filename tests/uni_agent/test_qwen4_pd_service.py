@@ -29,7 +29,8 @@ def test_preview_does_not_touch_devices_or_read_model(monkeypatch, capsys):
         assert cmd[cmd.index("--base-gpu-id") + 1] == ("4" if role == "decode" else "0")
         assert cmd[cmd.index("--tp-size") + 1] == "4"
         assert cmd[cmd.index("--dtype") + 1] == "bfloat16"
-        assert {"--enable-return-routed-experts", "--language-model-only", "--disable-radix-cache"} <= set(cmd)
+        assert {"--enable-return-routed-experts", "--skip-tokenizer-init", "--disable-radix-cache"} <= set(cmd)
+        assert "--language-model-only" not in cmd
         assert "--quantization" not in cmd and "--speculative-algorithm" not in cmd
         assert env["ASCEND_RT_VISIBLE_DEVICES"] == "0,1,2,3,4,5,6,7"
         assert env["SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS"] == "0"

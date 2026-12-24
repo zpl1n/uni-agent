@@ -59,7 +59,8 @@ def plan(args, directory):
             "--model-path",
             str(args.model),
             "--trust-remote-code",
-            "--language-model-only",
+            # Qwen4 PD rejects --language-model-only. Keep the same loader for
+            # the reference and both roles, with text-only token ID requests.
             "--skip-tokenizer-init",
             "--host",
             LOOPBACK,
