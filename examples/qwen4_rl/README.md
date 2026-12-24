@@ -2,7 +2,19 @@
 
 本目录提供 GRPO 配置、版本检查、SGLang PD 对照工具和适配 [verl #9338](https://github.com/verl-project/verl/pull/9338) 的六个补丁。首轮范围为单机、文本工具调用、BF16、冻结 Host VP 词表、R3 专家路由回放。默认用 SGLang 生成、FSDP-Turbo 训练，vLLM-Ascend 用于对照。
 
-vLLM-Ascend + FSDP-Turbo 已完成两步实卡 GRPO 验证。验收要求两批各 16 个输入、32 个成功会话和 32 个输出，失败会话、失败 UID 和未完成任务数均为零。跨后端比较时请留意输出层的精度，vLLM 在该次验证中将 `lm_head.weight` 从 FP32 转为 BF16。
+## 已验证范围
+
+在 Uni-Agent 单轮文本任务上，以下三种 FSDP-Turbo 组合均完成两步 GRPO。每步有 16 个输入和 32 个成功输出，失败会话、失败 UID、未完成任务及轨迹版本滞后均为零。
+
+| 生成方式 | 验收结果 |
+| --- | --- |
+| vLLM-Ascend 对照 | 两步梯度非零，完成 R3 回放及权重同步。比较精度时须考虑 `lm_head.weight` 从 FP32 到 BF16 的转换。 |
+| SGLang 非 PD，两个 TP4 副本 | 两个副本均确认版本 0、1、2，两步均记录了训练与评估的 40 层、top-8 路由输入。 |
+| SGLang PD，1P4 + 1D4 | P、D 均确认版本 0、1、2，两步均完成路由回放。训练进程的设备归属通过 `LOCAL_RANK`、Ray 分配及可见卡序共同核验。 |
+
+独立 PD 服务使用同一条 45 token 的输入，对照 TP4 分别生成 1 和 16 个 token。两组的首 token 交接、输出 ID 和专家路由均一致，最大 logprob 绝对差为 0。服务清理时监控记录了让卡，容器返回值为 0，已单独复核两份结果文件。
+
+传输日志显示 Mooncake 的 `AscendDirectTransport`。仅设置 TENT 和 MemFabric 参数不足以确认实际使用了 MemFabric 或 URMA。上述短任务未验证多轮工具调用、多模态训练、长程收敛或跨节点传输。
 
 Ascend 950 不支持对 NZ 格式的 MoE gate/up 权重切片执行原地 `copy_`。SGLang 训练及独立对照服务通过 `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=on` 保持 ND 格式，以支持增量刷新。该选择可能影响吞吐。
 
@@ -91,7 +103,7 @@ git -C verl-qwen4 diff fd999d4a b7288f3c | git -C uni-agent/verl apply --check -
 3. [IPC 补丁](patches/verl-sglang-qwen4-ipc.patch) 在 `sglang_rollout.py::ServerAdapter._update_qwen4_ipc` 避开进程外 HTTP 客户端缺少的 `Engine.serialize_tensors_per_rank` 及服务端 `get_parallel()` 上下文。每个 TP 组聚合句柄，等待 HTTP 确认并同步错误，刷新完成才发布版本。只覆盖非量化、无 LoRA/MTP、PP1、DP1、等宽 TP 的 NPU Qwen4 全量更新。真实 HCCL、NPU IPC 和失败恢复待验。两个版本发布 RPC 不具备原子回滚能力。
 4. [生命周期补丁](patches/verl-sglang-pd-lifecycle.patch) 在 `SGLangPDReplica.abort_all_requests` 先停 P，再停所有 D。`resume_generation` 等 D 全部恢复才开放 P，暂停失败需重新暂停。
 5. [路由补丁](patches/verl-sglang-pd-routes.patch) 在 `SGLangHttpServer._generate_disaggregated` 等待放行，`generate` 返回 P 的专家 ID。`join_pd_outputs` 校验派发和两端版本，按 `prompt_len + output_len - 1` 拼接。**首个生成 token 和它的 logprob 已在 D 返回值中**，只需补回 P 路由，重复拼接 token 会破坏训练对齐。
-6. [拓扑补丁](patches/verl-sglang-npu-topology.patch) 为显式开启的 Qwen4 NPU PD 启动分配两组物理卡，检查节点、TP/DP/PP、网络和设备序号。
+6. [拓扑补丁](patches/verl-sglang-npu-topology.patch) 为显式开启的 Qwen4 NPU PD 启动分配两组物理卡，检查节点、TP/DP/PP、网络和设备序号。Ray 回调线程的当前设备可能默认为 0，不能据此判断训练进程的设备。
 7. [跟踪补丁](patches/verl-sglang-trace.patch) 记录 FSDP-Turbo 每次切换 eval/train 后首个 packed 输入的路由形状。[Ray 补丁](patches/verl-ray-env.patch) 在 `ray.init` 前解析 `oc.env`，把实际模块路径、跟踪开关和 PD 网络变量传给 worker。
 
 ## SGLang PD 与两代 NPU 的缺口
@@ -105,7 +117,7 @@ git -C verl-qwen4 diff fd999d4a b7288f3c | git -C uni-agent/verl apply --check -
 | QSA 已压缩状态 | `get_qsa_compressed_state_buf_infos`、`disaggregation/mooncake/conn.py::maybe_send_extra` | `QSA_COMPRESSED` 按 KV 页索引。两类 QSA 都要求索引精确匹配，不允许静默截短或按普通 K/V 对半分。 |
 | 首 token 和采样元数据 | `disaggregation/prefill.py::_send_kv`、`disaggregation/decode.py::_commit_transfer_to_req` | 比较短答、长答和首 token 即结束的采样 ID、logprob。专家路由另走 P/D 返回值，参考 [SGLang 路由测试](https://github.com/sgl-project/sglang/blob/c3050b9fd26f4f1b248f194aee74b419c0e69e4b/test/registered/unit/disaggregation/test_pd_decode_routed_experts.py)。 |
 
-[上游 PD 文档](https://github.com/sgl-project/sglang/blob/c3050b9fd26f4f1b248f194aee74b419c0e69e4b/docs/docs/advanced_features/pd_disaggregation.mdx) 描述了两种设备可用的传输组件。Qwen4 在下列组合上均需实测。公开模型推理和通用 NPU PD 用例不能证明 Qwen4 多轮 RL 正确。
+[上游 PD 文档](https://github.com/sgl-project/sglang/blob/c3050b9fd26f4f1b248f194aee74b419c0e69e4b/docs/docs/advanced_features/pd_disaggregation.mdx) 描述了两种设备可用的传输组件。下列两种 MemFabric 配置仍需分别实测。公开模型推理和通用 NPU PD 用例不能证明 Qwen4 多轮 RL 正确。
 
 | 环境 | 首轮通信选择 | 待补齐的证据 |
 | --- | --- | --- |
@@ -139,7 +151,7 @@ export VERL_QWEN4_ROOT="$PWD/../verl-qwen4"
 export QWEN4_TOKENIZER_PATH="$MODEL"
 for v in "$PWD/verl" "$VERL_QWEN4_ROOT"; do
   PYTHONPATH="$v:$PWD" python3 -m pytest -q \
-    tests/uni_agent/test_verl_compat.py tests/uni_agent/test_qwen4_{launch,probe,smoke,pd_service,container}.py \
+    tests/uni_agent/test_verl_compat.py tests/uni_agent/test_qwen4_{launch,probe,smoke,pd_service,container,watch}.py \
     tests/uni_agent/gateway/test_message_codec_qwen4.py \
     tests/uni_agent/framework/test_qwen4_routes_on_cpu.py
 done
