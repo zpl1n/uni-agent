@@ -19,10 +19,10 @@ from tests.uni_agent.framework.support import (
     _FakeGatewayManager,
     _inline_runner_config,
 )
+from uni_agent._verl_compat import tensordict_utils as tu
 from uni_agent.framework.framework import GatewayAgentFramework, _RunnerConfig
 from uni_agent.gateway.session import Trajectory
 from uni_agent.tasks import TaskResult
-from verl.utils import tensordict_utils as tu
 
 
 def _rollout_cfg(*, topk_log_probs: int = 4, calculate_log_probs: bool = True):

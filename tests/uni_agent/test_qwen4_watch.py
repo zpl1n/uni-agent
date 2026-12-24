@@ -1,0 +1,62 @@
+"""Check shared A5 job admission and PID ownership without touching a device."""
+
+import pytest
+
+from examples.qwen4_rl.container import watch
+
+pytestmark = [pytest.mark.cpu, pytest.mark.level0]
+
+
+def _report(active=None):
+    active = active or {}
+    lines = [f"| {i}      | Ascend950DT      | OK            | 400.0 |" for i in range(8)]
+    lines += ["+=======================+", "| NPU ID | Process id | Process name | Memory | NA |"]
+    for i in range(8):
+        if i in active:
+            lines.extend(f"| {i}              | {pid}     | rayvLLMHttpSe  | 301  | NA |" for pid in active[i])
+        else:
+            lines.append(f"| No running processes found in NPU {i} |")
+    return "\n".join(lines)
+
+
+def test_idle_and_busy_cards():
+    assert watch.processes(_report()) == set()
+    assert watch.processes(_report({7: [5001]})) == {5001}
+    assert watch.processes(_report({0: [5001, 5002], 4: [5001], 7: [5003]})) == {5001, 5002, 5003}
+    assert watch.processes(_report({i: [1000 + i] for i in range(8)})) == set(range(1000, 1008))
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        "",
+        "npu-smi query failed",
+        _report().split("\n", 1)[1],
+        _report().rsplit("\n", 1)[0],
+        _report().replace("OK", "Warning", 1),
+        _report().replace("Ascend950DT", "Ascend910B", 1),
+        _report({3: ["N/A"]}),
+        _report({2: [5001]}) + "\n| No running processes found in NPU 2 |",
+    ],
+    ids=["empty", "error", "missing-device", "truncated", "unhealthy", "wrong-soc", "bad-pid", "contradictory"],
+)
+def test_unknown_reports_never_count_as_idle(report):
+    with pytest.raises(ValueError):
+        watch.processes(report)
+
+
+@pytest.mark.parametrize("interruption", [None, {5001}])
+def test_busy_or_unknown_sample_restarts_idle_window(interruption):
+    window = watch.IdleWindow(required=3)
+    assert [window.observe(set()) for _ in range(2)] == [False, False]
+    assert window.observe(interruption) is False
+    assert [window.observe(set()) for _ in range(3)] == [False, False, True]
+    assert window.observe(interruption) is False
+    assert window.observe(set()) is False
+
+
+def test_only_known_container_pids_are_ours():
+    active = watch.processes(_report({0: [5001, 5004], 1: [5001], 7: [5003]}))
+    assert watch.foreign_pids(active, set()) == active
+    assert watch.foreign_pids(active, {5001, 555555}) == {5004, 5003}
+    assert watch.foreign_pids(active, active) == set()

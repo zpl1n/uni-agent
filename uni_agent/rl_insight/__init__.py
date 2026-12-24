@@ -122,7 +122,7 @@ def trace_span(
     capability probe, and lazy init — so this forwards unconditionally and lets
     verl no-op when rl-insight is off or too old.
     """
-    from verl.utils.tracking import RLInsightLogger
+    from uni_agent._verl_compat import RLInsightLogger
 
     RLInsightLogger.trace_span(
         name=name,

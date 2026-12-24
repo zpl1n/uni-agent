@@ -23,15 +23,12 @@ from omegaconf import OmegaConf
 from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorData, NonTensorStack
 
+from uni_agent._verl_compat import compute_position_id_with_mask, initialize_tools_from_config, load_class_from_fqn, tq
+from uni_agent._verl_compat import tensordict_utils as tu
 from uni_agent.gateway.session import Trajectory
 from uni_agent.logging import LogContext, sample_logging
 from uni_agent.tasks import TaskResult
 from uni_agent.tracing import EpisodeTracer, load_tracer, rl_insight_episode_tracer, start_episode_trace
-from verl.tools.tool_registry import initialize_tools_from_config
-from verl.utils import tensordict_utils as tu
-from verl.utils.import_utils import load_class_from_fqn
-from verl.utils.model import compute_position_id_with_mask
-from verl.utils.transferqueue_utils import tq
 
 from .base import AgentFramework
 from .multi_modal_postprocess import compute_multi_modal_inputs, compute_position_ids
@@ -219,6 +216,30 @@ def _align_routed_experts(source: object, seq_len: int) -> torch.Tensor | None:
     return out
 
 
+def _align_qwen4_routed_experts(
+    source: object | None, *, seq_len: int, route_shape: tuple[int, int], trainable: bool
+) -> torch.Tensor:
+    """Keep one row per input token, using FSDP-Turbo's -1 sentinel for unrecorded positions."""
+    if source is None:
+        if trainable:
+            raise ValueError("Qwen4 routing replay requires routed_experts for every trainable trajectory")
+        # Keep the column present when a fully masked trajectory shares a session with trainable ones.
+        return torch.full((seq_len, *route_shape), -1, dtype=torch.int32)
+
+    experts = torch.as_tensor(source, device="cpu")
+    # SGLang omits the final token because it never predicts a successor.
+    if experts.shape not in ((seq_len - 1, *route_shape), (seq_len, *route_shape)):
+        raise ValueError(
+            f"Qwen4 routed_experts shape {tuple(experts.shape)} must be "
+            f"{(seq_len - 1, *route_shape)} or {(seq_len, *route_shape)}"
+        )
+    if experts.is_floating_point() or experts.is_complex() or experts.dtype == torch.bool:
+        raise ValueError(f"Qwen4 routed_experts must contain integer expert IDs, got {experts.dtype}")
+    out = torch.full((seq_len, *route_shape), -1, dtype=torch.int32)
+    out[: experts.size(0)] = experts
+    return out
+
+
 def _align_rollout_topk(
     trajectory: Trajectory,
     *,
@@ -391,6 +412,7 @@ class GatewayAgentFramework(AgentFramework):
     #: ray.cancel (letting its sandbox context manager tear down) before the
     #: framework escalates to a force-kill.
     _RUNNER_CANCEL_GRACE_SECONDS = 30.0
+    _qwen4_route_shape: tuple[int, int] | None = None
 
     def __init__(
         self,
@@ -439,6 +461,18 @@ class GatewayAgentFramework(AgentFramework):
                 self._select_functions[runner_name] = _load_select_function(runner_config.custom_select_function)
             except (TypeError, ValueError) as exc:
                 raise type(exc)(f"agent_runners.{runner_name}: {exc}") from exc
+
+    def configure_qwen4_routing_replay(self, *, config, hf_config) -> None:
+        """Use the model already loaded by the rollout adapter to validate the replay layout."""
+        self._qwen4_route_shape = None
+        if getattr(hf_config, "model_type", None) != "qwen4_moe":
+            return
+        mode = OmegaConf.select(config, "actor_rollout_ref.actor.fsdp_config.router_replay.mode")
+        enabled = OmegaConf.select(config, "actor_rollout_ref.rollout.enable_rollout_routing_replay", default=False)
+        if mode not in ("R3", "rollout_routing_replay") and not enabled:
+            return
+        text_config = getattr(hf_config, "text_config", hf_config)
+        self._qwen4_route_shape = (text_config.num_hidden_layers, text_config.num_experts_per_tok)
 
     @classmethod
     def from_config(
@@ -1467,7 +1501,14 @@ class GatewayAgentFramework(AgentFramework):
             field["rollout_topk_log_probs"] = rollout_topk_log_probs
             if rollout_support_complete is not None:
                 field["rollout_support_complete"] = rollout_support_complete
-        if trajectory.routed_experts is not None:
+        if self._qwen4_route_shape is not None:
+            field["routed_experts"] = _align_qwen4_routed_experts(
+                trajectory.routed_experts,
+                seq_len=input_ids.size(0),
+                route_shape=self._qwen4_route_shape,
+                trainable=bool(response_mask.any()),
+            )
+        elif trajectory.routed_experts is not None:
             aligned_experts = _align_routed_experts(trajectory.routed_experts, input_ids.size(0))
             if aligned_experts is not None:
                 field["routed_experts"] = aligned_experts

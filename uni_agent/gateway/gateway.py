@@ -17,6 +17,7 @@ import ray
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from uni_agent._verl_compat import is_valid_ipv6_address
 from uni_agent.gateway.adapters.agent_context import agent_context_from_headers
 from uni_agent.gateway.adapters.anthropic import (
     anthropic_build_response,
@@ -47,7 +48,6 @@ from uni_agent.gateway.session import (
 )
 from uni_agent.gateway.session.tree_session import TreeGatewaySession
 from uni_agent.gateway.session.types import UnsupportedMediaError
-from verl.utils.net_utils import is_valid_ipv6_address
 from verl.workers.rollout.utils import run_uvicorn
 
 DEFAULT_ALLOWED_REQUEST_SAMPLING_KEYS = frozenset({"max_tokens", "stop"})

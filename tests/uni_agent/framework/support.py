@@ -14,9 +14,9 @@ from __future__ import annotations
 
 from omegaconf import OmegaConf
 
+from uni_agent._verl_compat import tensordict_utils as tu
 from uni_agent.framework.framework import GatewayAgentFramework
 from uni_agent.gateway.session import SessionHandle, Trajectory
-from verl.utils import tensordict_utils as tu
 
 _TEST_INLINE_RUNNERS = {}
 

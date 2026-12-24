@@ -1,0 +1,243 @@
+"""Compose the Uni-Agent Qwen4 GRPO job on top of the locked verl #9338 recipe."""
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+RECIPE = "examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh"
+DEFAULT_TASK = ROOT / "examples/quickstart/training/task_config_react.yaml"
+PATCHES = (
+    "verl-ray-env.patch",
+    "verl-sglang-pd-lifecycle.patch",
+    "verl-sglang-pd-routes.patch",
+    "verl-sglang-qwen4-ipc.patch",
+    "verl-sglang-npu-topology.patch",
+    "verl-sglang-trace.patch",
+)
+PD_ENV = {
+    "MC_USE_TENT": "1",
+    "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
+    "MF_PROTOCOL": "device_urma",
+    "MF_TRANSFER_TIMEOUT": "10000",
+    "SGLANG_MOONCAKE_TRANSFER_ENGINE": "te",
+    "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS": "0",
+    "SGLANG_MOONCAKE_SEND_AUX_TCP": "0",
+    "ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7",
+    "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1",
+}
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def check_sources(workspace, *, check_patches=True):
+    """Check individual checkouts, including nested submodules. Never fetch or reset."""
+    # A caller may supply a stricter source manifest. The PR base is mandatory by default.
+    manifest = HERE / "sources.lock.json"
+    if manifest.is_file():
+        lock = json.loads(manifest.read_text(encoding="utf-8"))
+    else:
+        lock = {"verl-qwen4": {"revision": "b7288f3ce3c53d24160764cdb14726d222529f25"}}
+    errors = []
+    for name, spec in lock.items():
+        repo = ROOT if name == "uni-agent" else workspace / name
+        if name.startswith("uni-agent/"):
+            repo = ROOT / name.removeprefix("uni-agent/")
+        try:
+            if Path(git(repo, "rev-parse", "--show-toplevel")).resolve() != repo.resolve():
+                errors.append(f"{name} is not initialized")
+                continue
+            head = git(repo, "rev-parse", "HEAD")
+            if name == "uni-agent":
+                git(repo, "merge-base", "--is-ancestor", spec["revision"], head)
+            elif head != spec["revision"]:
+                errors.append(f"{name} expected {spec['revision']}, got {head}")
+            if spec.get("url") and git(repo, "remote", "get-url", "origin").removesuffix(".git") != spec[
+                "url"
+            ].removesuffix(".git"):
+                errors.append(f"{name} expected origin {spec['url']}")
+            state = "modified" if git(repo, "status", "--porcelain", "--ignore-submodules=all") else "clean"
+            print(f"{name:40} {head[:12]} {state}")
+        except subprocess.CalledProcessError as exc:
+            errors.append(f"{name} failed {exc.cmd[3]} check in {repo}")
+    if check_patches:
+        for name in PATCHES:
+            patch = HERE / "patches" / name
+            try:
+                git(workspace / "verl-qwen4", "apply", "--reverse", "--check", str(patch))
+                print(f"{patch.name} applied")
+            except subprocess.CalledProcessError:
+                errors.append(f"{patch.name} missing or modified in verl-qwen4")
+    if errors:
+        raise ValueError("\n".join(errors))
+
+
+def overrides(backend, task, pd=False, *, smoke=False):
+    rollout = "actor_rollout_ref.rollout"
+    framework = f"++{rollout}.custom.agent_framework"
+    runner = f"{framework}.agent_runners.task"
+    runner_module = "examples.qwen4_rl.smoke" if smoke else "uni_agent.framework.task_runner"
+    args = [
+        "trainer.v1.trainer_mode=sync",
+        "transfer_queue.enable=True",
+        # The recipe appends the HF modules cache before Hydra resolves this.
+        "++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH=${oc.env:PYTHONPATH}",
+        "data.return_raw_chat=True",
+        "data.trust_remote_code=True",
+        "algorithm.rollout_correction.bypass_mode=False",
+        f"{rollout}.multi_turn.enable=True",
+        f"++{rollout}.multi_turn.format=qwen4",
+        f"++{rollout}.agent.agent_loop_manager_class=uni_agent.framework.entry.AgentFrameworkRolloutAdapter",
+        f"{framework}.gateway_count=1",
+        f"{framework}.allowed_request_sampling_param_keys=[temperature,top_p,top_k]",
+        f"{runner}.runner_fqn={runner_module}.run_task",
+        f"{runner}.dispatch_mode=ray_task",
+        f"{runner}.max_concurrent_sessions=8",
+        f"{runner}.runner_kwargs.task_config_path={json.dumps(str(task), ensure_ascii=False)}",
+        f"{runner}.runner_kwargs.model_name=Qwen4-35B-A3B",
+        "reward.reward_manager.name=dapo",
+        "reward.custom_reward_function.path=pkg://uni_agent.framework.task_runner",
+        "reward.custom_reward_function.name=score_from_runner_result",
+    ]
+    if smoke:
+        args += [
+            "++data.apply_chat_template_kwargs.reasoning_effort=off",
+            "data.filter_overlong_prompts=False",
+            "trainer.resume_mode=disable",
+            f"{rollout}.moe_load_balance_metrics_interval=1",
+            "++ray_kwargs.ray_init.runtime_env.env_vars.UA_QWEN4_TRACE=${oc.env:UA_QWEN4_TRACE}",
+        ]
+    if backend == "sglang":
+        args += [
+            f"{rollout}.name=sglang",
+            # Frozen PLE weights are absent from the actor's incremental updates.
+            f"{rollout}.load_format=auto",
+            f"++{rollout}.engine_kwargs.sglang.enable_fp32_lm_head=True",
+            f"++{rollout}.engine_kwargs.sglang.qsa_indexer_dtype=bfloat16",
+            f"++{rollout}.engine_kwargs.sglang.disable_radix_cache=True",
+        ]
+    if pd:
+        if backend != "sglang":
+            raise ValueError("The Qwen4 PD path targets SGLang only")
+        args += [
+            f"++{rollout}.custom.qwen4_npu_pd=True",
+            f"{rollout}.disaggregation.enabled=True",
+            f"{rollout}.disaggregation.prefill_replicas=1",
+            f"{rollout}.disaggregation.decode_replicas=1",
+            f"{rollout}.disaggregation.transfer_backend=mooncake",
+        ]
+        for key in [*PD_ENV, "MC_TENT_CONF", "SGLANG_HOST_IP"]:
+            args.append(f"++ray_kwargs.ray_init.runtime_env.env_vars.{key}=${{oc.env:{key}}}")
+    return args
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-sources", action="store_true", help="verify revisions and integration patches only")
+    mode.add_argument("--run", action="store_true", help="execute the recipe using a reviewed checkpoint")
+    mode.add_argument("--render-config", action="store_true", help="ask Hydra to print the job without training")
+    mode.add_argument("--dry-run", action="store_true", help="print the job without loading the checkpoint (default)")
+    parser.add_argument("--workspace", type=Path, default=ROOT.parent, help="parent of the sibling checkouts")
+    parser.add_argument("--backend", choices=("sglang", "vllm"), default="sglang")
+    parser.add_argument("--task-config", type=Path)
+    parser.add_argument("--smoke-dir", type=Path, help="use task.yaml and both Parquet splits from smoke_data.py")
+    parser.add_argument("--model", type=Path, help="trusted Qwen4-35B-A3B checkpoint directory")
+    parser.add_argument("--train", type=Path, help="agent training parquet")
+    parser.add_argument("--val", type=Path, help="agent validation parquet")
+    parser.add_argument("--pd", action="store_true", help="experimental 1P4 + 1D4 on eight dedicated Ascend devices")
+    args = parser.parse_args()
+    workspace = args.workspace.resolve()
+    if args.smoke_dir:
+        if args.train or args.val or args.task_config:
+            parser.error("--smoke-dir supplies all of --task-config, --train and --val")
+        args.task_config = args.smoke_dir / "task.yaml"
+        args.train = args.smoke_dir / "train.parquet"
+        args.val = args.smoke_dir / "val.parquet"
+    task = (args.task_config or DEFAULT_TASK).resolve()
+    execute = args.run or args.render_config
+    if args.pd and args.run:
+        if not Path(os.environ.get("MC_TENT_CONF", "")).is_file() or not os.getenv("SGLANG_HOST_IP"):
+            parser.error("NPU PD needs MC_TENT_CONF and SGLANG_HOST_IP for the local MemFabric interface")
+        if (
+            os.getenv("ASCEND_RT_VISIBLE_DEVICES", PD_ENV["ASCEND_RT_VISIBLE_DEVICES"])
+            != PD_ENV["ASCEND_RT_VISIBLE_DEVICES"]
+        ):
+            parser.error("NPU PD needs physical devices 0..7 in rank order")
+    try:
+        if args.check_sources or execute:
+            check_sources(workspace)
+        if args.check_sources:
+            return
+        extra = overrides(args.backend, task, args.pd, smoke=bool(args.smoke_dir))
+    except ValueError as exc:
+        parser.error(str(exc))
+    verl = workspace / "verl-qwen4"
+    paths = [verl, ROOT, workspace / "FSDPTurbo"]
+    if args.backend == "sglang":
+        paths.append(workspace / "sglang/python")
+    paths = [str(path) for path in paths]
+    if os.getenv("PYTHONPATH"):
+        paths.append(os.environ["PYTHONPATH"])
+    env = {
+        "PYTHONPATH": os.pathsep.join(paths),
+        "EXPERIMENT_NAME": os.getenv("EXPERIMENT_NAME", f"uni-agent-qwen4-{args.backend}" + ("-pd" if args.pd else "")),
+        "TOTAL_TRAINING_STEPS": os.getenv("TOTAL_TRAINING_STEPS", "2"),
+        "VAL_BEFORE_TRAIN": os.getenv("VAL_BEFORE_TRAIN", "False"),
+        "TRUST_REMOTE_CODE": "True",
+        "GEN_PP": "1",
+    }
+    if args.smoke_dir:
+        env.update(
+            UA_QWEN4_TRACE="1",
+            MAX_PROMPT_LENGTH="256",
+            MAX_RESPONSE_LENGTH="64",
+            ROLLOUT_N="2",
+            TRAIN_BATCH_SIZE="16",
+            PPO_MINI_BATCH_SIZE="16",
+            SAVE_FREQ="-1",
+            TEST_FREQ="-1",
+            TOTAL_TRAINING_STEPS="2",
+        )
+    if args.pd:
+        env.update({key: os.getenv(key, value) for key, value in PD_ENV.items()})
+        if os.getenv("MC_TENT_CONF"):
+            env["MC_TENT_CONF"] = str(Path(os.environ["MC_TENT_CONF"]).resolve())
+        env.update(NNODES="1", NDEVICES_PER_NODE="8", GEN_TP="4")
+    for key, value in [("HF_MODEL_PATH", args.model), ("train_path", args.train), ("test_path", args.val)]:
+        if value is None and execute:
+            parser.error("Provide --model with --train and --val or --smoke-dir")
+        if value is not None:
+            env[key] = str(value.resolve())
+    cmd = ["bash", RECIPE, *extra]
+    if os.getenv("UA_HYDRA_DIR"):
+        cmd.append("hydra.run.dir=" + json.dumps(os.environ["UA_HYDRA_DIR"]))
+    if args.render_config:
+        cmd.extend(["--cfg", "job"])
+    if not execute:
+        print(f"cd {shlex.quote(str(verl))}")
+        print(shlex.join(["env", *(f"{k}={v}" for k, v in env.items()), *cmd]))
+        return
+    for file in [
+        task,
+        verl / RECIPE,
+        args.train,
+        args.val,
+        args.model / "config.json",
+        args.model / "model.safetensors.index.json",
+    ]:
+        if not file.is_file():
+            parser.error(f"Missing file {file}")
+    if json.loads((args.model / "config.json").read_text(encoding="utf-8")).get("model_type") != "qwen4_moe":
+        parser.error("Expected a qwen4_moe checkpoint")
+    subprocess.run(cmd, cwd=verl, env={**os.environ, **env}, check=True)
+
+
+if __name__ == "__main__":
+    main()

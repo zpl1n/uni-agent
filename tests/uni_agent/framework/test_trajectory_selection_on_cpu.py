@@ -22,11 +22,11 @@ from tests.uni_agent.framework.support import (
     _inline_runner_config,
     _trajectory,
 )
+from uni_agent._verl_compat import load_extern_object
+from uni_agent._verl_compat import tensordict_utils as tu
 from uni_agent.framework.framework import GatewayAgentFramework
 from uni_agent.framework.trajectory_selection import _select_session_trajectories
 from uni_agent.gateway.session import Trajectory
-from verl.utils import tensordict_utils as tu
-from verl.utils.import_utils import load_extern_object
 
 _SELECT_DOUBLES_MODULE = "tests.uni_agent.framework.support"
 

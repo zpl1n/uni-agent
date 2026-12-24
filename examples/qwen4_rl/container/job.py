@@ -1,0 +1,86 @@
+"""Container entry point for preflight, two-step Uni-Agent and standalone PD checks."""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path("/ua/uni-agent")
+EXAMPLE = ROOT / "examples/qwen4_rl"
+OUT = Path("/results")
+
+
+def run(*args):
+    print("Running", *args, flush=True)
+    subprocess.run([sys.executable, *map(str, args)], cwd=ROOT, check=True)
+
+
+def main(stage):
+    if stage not in {"check-vllm", "check-sglang", "check-kernel", "vllm", "sglang", "pd-service", "pd-train"}:
+        raise ValueError(stage)
+    backend = "vllm" if stage.endswith("vllm") else "sglang"
+    live = not stage.startswith("check-")
+    os.environ.update(
+        LOG_DIR=str(OUT / "logs"),
+        UNI_AGENT_LOG_DIR=str(OUT / "agent"),
+        CHECKPOINT_DIR=str(OUT / "ckpt"),
+        UA_HYDRA_DIR=str(OUT / "hydra"),
+        RAY_TMPDIR="/tmp",
+    )
+    run(EXAMPLE / "launch.py", "--check-sources")
+    options = ["--devices"] if live else []
+    if stage == "check-kernel" or (live and backend == "sglang"):
+        options.append("--kernel")
+    run(EXAMPLE / "container/preflight.py", "--backend", backend, "--output", OUT, *options)
+    if stage == "check-kernel":
+        return
+    if stage.startswith("pd-") or stage == "check-sglang":
+        sys.path.insert(0, str(EXAMPLE))
+        from pd_service import tent_config
+
+        # The CPU-only network namespace has no routable interface. Use TEST-NET-1 for the preview.
+        host = socket.gethostbyname(socket.gethostname()) if live else "192.0.2.10"
+        tent = OUT / "tent.json"
+        tent.write_text(json.dumps(tent_config(host), indent=2))
+        os.environ.update(SGLANG_HOST_IP=host, MC_TENT_CONF=str(tent), ASCEND_RT_VISIBLE_DEVICES="0,1,2,3,4,5,6,7")
+        if stage != "pd-train":
+            run(
+                EXAMPLE / "pd_service.py",
+                "--run" if live else "--dry-run",
+                "--sglang-root",
+                "/ua/sglang",
+                "--model",
+                "/model",
+                "--input-ids",
+                OUT / "prompt.json",
+                "--rpc-host",
+                host,
+                "--log-dir",
+                OUT / "pd",
+                "--tokens",
+                "1",
+                "16",
+            )
+            if live:
+                return
+    run(EXAMPLE / "smoke_data.py", "--output-dir", OUT / "smoke")
+    args = [
+        EXAMPLE / "launch.py",
+        "--run" if live else "--render-config",
+        "--backend",
+        backend,
+        "--model",
+        "/model",
+        "--smoke-dir",
+        OUT / "smoke",
+    ]
+    run(*args, *(["--pd"] if stage == "pd-train" else []))
+    if stage == "check-sglang":
+        os.environ["LOG_DIR"] = str(OUT / "pd-config")
+        run(*args, "--pd")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

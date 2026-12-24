@@ -1,0 +1,334 @@
+diff --git a/tests/workers/rollout/rollout_sglang/test_sglang_pd_routes_on_cpu.py b/tests/workers/rollout/rollout_sglang/test_sglang_pd_routes_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a07d2300bdf5151f5bb2c1c7066b868ad6ca5c3
+--- /dev/null
++++ b/tests/workers/rollout/rollout_sglang/test_sglang_pd_routes_on_cpu.py
+@@ -0,0 +1,90 @@
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++
++from verl.workers.rollout.sglang.utils.pd_routes import join_pd_outputs
++
++
++def _output(routes, tokens=(), step=7):
++    return SimpleNamespace(
++        token_ids=list(tokens),
++        log_probs=[-0.1] * len(tokens),
++        routed_experts=routes,
++        stop_reason="stop",
++        extra_fields={"global_steps": step, "response_topk_ids": [[t] for t in tokens]},
++    )
++
++
++def _routes(rows):
++    return np.arange(rows * 6, dtype=np.int32).reshape(rows, 2, 3)
++
++
++def test_pd_routes_align_with_prompt_and_all_but_last_output_token():
++    routes = _routes(5)
++    prefill = _output(routes[:3])
++    decode = _output(routes[3:], [10, 11, 12])
++    result = join_pd_outputs(prefill, decode, prompt_len=3, replay=True, global_steps=7)
++    assert result is decode
++    np.testing.assert_array_equal(result.routed_experts, routes)
++    assert result.token_ids == [10, 11, 12]
++    assert result.log_probs == [-0.1] * 3
++    assert result.extra_fields["response_topk_ids"] == [[10], [11], [12]]
++
++
++@pytest.mark.parametrize("suffix", [None, _routes(0)])
++def test_pd_single_token_requires_only_prompt_routes(suffix):
++    prompt = _routes(3)
++    result = join_pd_outputs(_output(prompt), _output(suffix, [10]), prompt_len=3, replay=True, global_steps=7)
++    np.testing.assert_array_equal(result.routed_experts, prompt)
++
++
++def test_pd_empty_abort_can_retry_without_routes_across_weight_update():
++    decode = _output(_routes(0), step=8)
++    decode.stop_reason = "abort"
++    result = join_pd_outputs(_output(_routes(3)), decode, prompt_len=3, replay=True, global_steps=7)
++    assert result.stop_reason == "abort" and not result.token_ids
++    assert result.routed_experts is None
++
++
++@pytest.mark.parametrize(
++    "prefix, suffix, leg",
++    [
++        (None, _routes(2), "prefill"),
++        (_routes(2), _routes(2), "prefill"),
++        (_routes(3), None, "decode"),
++        (_routes(3), _routes(1), "decode"),
++        (_routes(3), _routes(5), "decode"),  # stale prompt rows from decode
++        (_routes(3), _routes(2).reshape(2, 3, 2), "decode"),
++    ],
++)
++def test_pd_rejects_misaligned_routes(prefix, suffix, leg):
++    with pytest.raises(ValueError, match=f"{leg} routed_experts"):
++        join_pd_outputs(_output(prefix), _output(suffix, [10, 11, 12]), prompt_len=3, replay=True, global_steps=7)
++
++
++@pytest.mark.parametrize("p_step, d_step", [(7, 8), (8, 7), (8, 8), (None, 7)])
++def test_pd_rejects_mixed_or_changed_weight_versions_even_without_replay(p_step, d_step):
++    with pytest.raises(ValueError, match="weight version mismatch"):
++        join_pd_outputs(
++            _output(None, step=p_step), _output(None, [10], step=d_step), prompt_len=3, replay=False, global_steps=7
++        )
++
++
++def test_pd_without_replay_preserves_decode_result_before_first_weight_update():
++    decode = _output(None, [10, 11], step=None)
++    assert join_pd_outputs(_output(None, step=None), decode, prompt_len=3, replay=False, global_steps=None) is decode
+diff --git a/tests/workers/rollout/rollout_sglang/test_sglang_score_centering_on_cpu.py b/tests/workers/rollout/rollout_sglang/test_sglang_score_centering_on_cpu.py
+index 0e43f3740d337d84e21a2532ac4414a6cd6ecdac..e84577731a03a35d2ea9f19573440eacf2ed93eb 100644
+--- a/tests/workers/rollout/rollout_sglang/test_sglang_score_centering_on_cpu.py
++++ b/tests/workers/rollout/rollout_sglang/test_sglang_score_centering_on_cpu.py
+@@ -339,6 +339,8 @@ class _GenerateRequest:
+     bootstrap_host: str | None = None
+     bootstrap_port: int | None = None
+     bootstrap_room: int | None = None
++    return_routed_experts: bool = False
++    routed_experts_start_len: int = 0
+
+
+ @pytest.fixture
+@@ -398,6 +400,8 @@ def _server_with_response(server_module, output_ids, meta_info, *, k, finish="st
+
+     server = object.__new__(server_module.SGLangHttpServer)
+     server._disaggregation_role = "null"
++    server._generation_allowed = asyncio.Event()
++    server._generation_allowed.set()
+     server._default_stop_token_ids = ()
+     server._topk_budget_warnings = set()
+     server._topk_coverage_warnings = set()
+@@ -760,7 +764,7 @@ async def test_generate_nonempty_abort_preserves_complete_records(sglang_server_
+ @pytest.mark.parametrize("top_k", [-1, 2])
+ async def test_generate_pd_prefill_leg_skips_discarded_topk_extraction(sglang_server_module, monkeypatch, top_k):
+     monkeypatch.setenv("SGLANG_ENABLE_DISAGG_SAMPLING_MASK", "1")
+-    # Prefill returns a non-empty output_ids without top-k/mask buffers; its TokenOutput is discarded.
++    # Prefill returns non-empty output_ids without top-k/mask buffers. Decode owns those records.
+     prefill, prefill_requests = _server_with_response(sglang_server_module, [6], {}, k=2, finish="length")
+     prefill._disaggregation_role = "prefill"
+     prefill._pd_bootstrap_host = "127.0.0.1"
+@@ -795,6 +799,52 @@ async def test_generate_pd_prefill_leg_skips_discarded_topk_extraction(sglang_se
+     np.testing.assert_array_equal(out.extra_fields["response_topk_ids"], [[1, 6]])
+
+
++@pytest.mark.asyncio
++async def test_generate_pd_routes_waits_for_resume_and_joins_both_legs(sglang_server_module, monkeypatch):
++    module = ModuleType("sglang.srt.state_capturer.routed_experts")
++
++    def extract(output):
++        return np.frombuffer(base64.b64decode(output["meta_info"]["routed_experts"]), dtype=np.int32)
++
++    module.extract_routed_experts_from_meta_info = extract
++    monkeypatch.setitem(sys.modules, module.__name__, module)
++    routes = np.arange(4 * 2 * 3, dtype=np.int32).reshape(4, 2, 3)
++    p_meta = {"routed_experts": base64.b64encode(routes[:3].tobytes()).decode()}
++    d_meta = {
++        "routed_experts": base64.b64encode(routes[3:].tobytes()).decode(),
++        "output_token_logprobs": _token_logprobs([6, 7], [-0.5, -1.0]),
++    }
++    prefill, p_requests = _server_with_response(sglang_server_module, [6], p_meta, k=0, finish="length")
++    decode, d_requests = _server_with_response(sglang_server_module, [6, 7], d_meta, k=0)
++    for server, role in ((prefill, "prefill"), (decode, "decode")):
++        server._disaggregation_role = role
++        server.config = sglang_server_module.RolloutConfig(
++            name="sglang", max_model_len=64, enable_rollout_routing_replay=True
++        )
++        server.model_config.hf_config.text_config = SimpleNamespace(num_hidden_layers=2, num_experts_per_tok=3)
++
++    submitted = []
++
++    def submit(*args, **kwargs):
++        submitted.append(kwargs["bootstrap_room"])
++        return decode.generate(*args, **kwargs)
++
++    prefill._pd_bootstrap_host = "127.0.0.1"
++    prefill._disaggregation_bootstrap_port = 12345
++    prefill._pd_decode_peers = [SimpleNamespace(generate=SimpleNamespace(remote=submit))]
++    prefill._generation_allowed.clear()
++    task = asyncio.create_task(prefill.generate([1, 2, 3], {"max_tokens": 2, "logprobs": True}, "pd-rr"))
++    await asyncio.sleep(0)
++    assert not submitted and not p_requests
++    prefill._generation_allowed.set()
++    result = await asyncio.wait_for(task, timeout=5)
++    assert submitted == [p_requests[0].bootstrap_room] == [d_requests[0].bootstrap_room]
++    assert p_requests[0].return_routed_experts and d_requests[0].return_routed_experts
++    assert p_requests[0].routed_experts_start_len == 0 and d_requests[0].routed_experts_start_len == 3
++    np.testing.assert_array_equal(result.routed_experts, routes)
++    assert result.token_ids == [6, 7] and result.log_probs == [-0.5, -1.0]
++
++
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("attr, value", [("enable_watermark", True), ("watermark_config", "watermark.json")])
+ async def test_generate_rejects_untruncated_with_watermarking_enabled(sglang_server_module, attr, value):
+diff --git a/verl/workers/rollout/sglang/async_sglang_server.py b/verl/workers/rollout/sglang/async_sglang_server.py
+index 2d3f0c16971de563c642c65987f7ad231cebc35a..cfbb0ed012f9899c2f8f227b1a9af54f2d1198e7 100644
+--- a/verl/workers/rollout/sglang/async_sglang_server.py
++++ b/verl/workers/rollout/sglang/async_sglang_server.py
+@@ -57,6 +57,7 @@ from verl.utils.profiler import (
+ )
+ from verl.workers.config import HFModelConfig, RolloutConfig
+ from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
++from verl.workers.rollout.sglang.utils.pd_routes import join_pd_outputs
+ from verl.workers.rollout.sglang.utils.quant_utils import (
+     prepare_sglang_quantization,
+     resolve_sglang_quantization_config,
+@@ -597,7 +598,11 @@ class SGLangHttpServer:
+         image_data: Optional[list[Any]],
+         video_data: Optional[list[Any]],
+     ) -> TokenOutput:
+-        """Fan out paired local-prefill + remote-decode calls and return the decode output."""
++        """Return decode's generated tokens and join the two legs' routing metadata."""
++        # Wait before submitting either leg. Ray dispatches the remote decode
++        # immediately, even if the local prefill coroutine has not started.
++        await self._generation_allowed.wait()
++        global_steps = self.global_steps
+         room = secrets.randbits(63)
+         decode_peer = self._pd_decode_peers[secrets.randbelow(len(self._pd_decode_peers))]
+         prefill_coro = self.generate(
+@@ -620,8 +625,14 @@ class SGLangHttpServer:
+             bootstrap_port=self._disaggregation_bootstrap_port,
+             bootstrap_room=room,
+         )
+-        _, decode_output = await asyncio.gather(prefill_coro, decode_coro)
+-        return decode_output
++        prefill_output, decode_output = await asyncio.gather(prefill_coro, decode_coro)
++        return join_pd_outputs(
++            prefill_output,
++            decode_output,
++            prompt_len=len(prompt_ids),
++            replay=self.config.enable_rollout_routing_replay,
++            global_steps=global_steps,
++        )
+
+     def _prepare_sampling_params(
+         self, prompt_ids: list[int], sampling_params: dict[str, Any]
+@@ -857,8 +868,8 @@ class SGLangHttpServer:
+             has_raw_images = False
+
+         # PD top-level dispatch: prefill mints a bootstrap_room and fans out
+-        # paired local-prefill + remote-decode calls; decode returns the tokens
+-        # (prefill only materialises KV and pushes via NIXL). Random peer
++        # paired local-prefill + remote-decode calls. Decode returns the tokens
++        # and prefill supplies the prompt rows for routing replay. Random peer
+         # choice avoids systematic skew from heavy-tailed RL prompt lengths.
+         if self._disaggregation_role == "prefill" and self._pd_decode_peers and bootstrap_room is None:
+             return await self._generate_disaggregated(prompt_ids, sampling_params, request_id, image_data, video_data)
+@@ -899,6 +910,10 @@ class SGLangHttpServer:
+
+         if self.config.enable_rollout_routing_replay:
+             request["return_routed_experts"] = True
++            if self._disaggregation_role == "decode" and bootstrap_room is not None:
++                # SGLang 1.0.0 also reads the unpopulated prompt slots unless the
++                # caller explicitly starts at the first decode input.
++                request["routed_experts_start_len"] = len(prompt_ids)
+
+         # SGLang's scheduler rejects disagg-mode requests without bootstrap_room.
+         if bootstrap_room is not None:
+@@ -932,12 +947,13 @@ class SGLangHttpServer:
+         finish_reason = finish_reason["type"] if finish_reason else None
+         extra_fields = {"global_steps": self.global_steps}
+
+-        # The PD prefill leg only materializes KV and hands off first-token state; its output is discarded.
++        # Decode already includes the handoff token and its logprob. Only prefill
++        # ran the prompt tokens, so retain their routes without parsing top-k here.
+         if is_pd_prefill_leg:
+             return TokenOutput(
+                 token_ids=[],
+                 log_probs=None,
+-                routed_experts=None,
++                routed_experts=self._extract_routed_experts(output),
+                 stop_reason=finish_reason,
+                 extra_fields=extra_fields,
+             )
+diff --git a/verl/workers/rollout/sglang/utils/pd_routes.py b/verl/workers/rollout/sglang/utils/pd_routes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c37b6d8038972b52b38b60d7148659e31ffb5622
+--- /dev/null
++++ b/verl/workers/rollout/sglang/utils/pd_routes.py
+@@ -0,0 +1,68 @@
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Reassemble SGLang prefill/decode results for rollout."""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++import numpy as np
++
++if TYPE_CHECKING:
++    from verl.workers.rollout.replica import TokenOutput
++
++
++def join_pd_outputs(
++    prefill: TokenOutput,
++    decode: TokenOutput,
++    *,
++    prompt_len: int,
++    replay: bool,
++    global_steps: int | None,
++) -> TokenOutput:
++    """Keep decode's response and align route rows to prompt + output[:-1]."""
++    if not decode.token_ids:
++        # A zero-token abort may have no routes, or only the discarded prompt.
++        decode.routed_experts = None
++        return decode
++
++    p_step = prefill.extra_fields.get("global_steps")
++    d_step = decode.extra_fields.get("global_steps")
++    if (p_step, d_step) != (global_steps, global_steps):
++        raise ValueError(
++            f"SGLang PD weight version mismatch (dispatch={global_steps}, prefill={p_step}, decode={d_step})"
++        )
++    if not replay:
++        return decode
++
++    # Prefill sampled the handoff token. Its last prompt row predicts that
++    # token, and decode owns one row for each subsequent token.
++    prefix = prefill.routed_experts
++    suffix = decode.routed_experts
++    decode_len = len(decode.token_ids) - 1
++    if prefix is None or prefix.ndim != 3 or len(prefix) != prompt_len:
++        raise ValueError(
++            f"SGLang PD prefill routed_experts expected {prompt_len} rows, got {getattr(prefix, 'shape', None)}"
++        )
++    if suffix is None and decode_len == 0:
++        decode.routed_experts = prefix
++        return decode
++    expected = (decode_len, *prefix.shape[1:])
++    if suffix is None or suffix.shape != expected:
++        raise ValueError(
++            f"SGLang PD decode routed_experts expected shape {expected}, got {getattr(suffix, 'shape', None)}"
++        )
++    decode.routed_experts = np.concatenate((prefix, suffix), axis=0) if decode_len else prefix
++    return decode

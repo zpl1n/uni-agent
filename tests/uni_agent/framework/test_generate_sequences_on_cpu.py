@@ -20,10 +20,10 @@ from tests.uni_agent.framework.support import (
     _trajectory,
 )
 from tests.uni_agent.support import logging_runner
+from uni_agent._verl_compat import tensordict_utils as tu
 from uni_agent.framework.framework import GatewayAgentFramework, _align_routed_experts
 from uni_agent.gateway.session import Trajectory
 from uni_agent.tasks import TaskResult
-from verl.utils import tensordict_utils as tu
 
 _RUNNER_CALLS = []
 _POSTPROCESSOR_CALLS = []

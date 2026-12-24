@@ -1,0 +1,133 @@
+"""Exercise the host-side job guard and verify safetensors without accelerator hardware."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from examples.qwen4_rl.container import a5, preflight
+from examples.qwen4_rl.container.verify import verify
+
+pytestmark = [pytest.mark.cpu, pytest.mark.level0]
+
+
+def _idle():
+    return "\n".join(f"| {i} | Ascend950DT | OK | 380.2 |\n| No running processes found in NPU {i} |" for i in range(8))
+
+
+def test_rejects_partial_or_unhealthy_allocations():
+    a5.check_idle(_idle())
+    for report in [
+        "",
+        _idle().replace("No running processes found in NPU 7", "123 VLLMWorker_TP"),
+        _idle().replace("OK", "Warning", 1),
+        _idle().replace("950DT", "910B"),
+    ]:
+        with pytest.raises(ValueError):
+            a5.check_idle(report)
+
+
+@pytest.mark.parametrize("stage", ["check-sglang", "check-vllm", "check-kernel"])
+def test_no_devices_or_network_for_preflight(stage):
+    args = SimpleNamespace(stage=stage, image="example-image", workspace="/wk", model="/weights")
+    cmd = a5.docker_command(args, Path("/wk/results/1"))
+    assert "--device" not in cmd and "--privileged" not in cmd
+    assert cmd[cmd.index("--network") + 1] == "none"
+    assert "/wk:/ua:ro" in cmd and "/weights:/model:ro" in cmd
+    if stage == "check-kernel":
+        assert "example-image" in cmd
+
+
+@pytest.mark.parametrize("stage", ["sglang", "pd-service", "pd-train"])
+def test_sglang_jobs_use_selected_image_and_devices(monkeypatch, stage):
+    monkeypatch.setattr(a5, "devices", lambda: ["--device", "/dev/davinci0"])
+    args = SimpleNamespace(stage=stage, image="example-image", workspace="/wk", model="/weights")
+    cmd = a5.docker_command(args, Path("/wk/results/1"))
+    assert "example-image" in cmd
+    assert "--device" in cmd and "--privileged" not in cmd
+
+
+def test_reject_incomplete_kernel_bundle(tmp_path):
+    names = [
+        "sgl_cann_recipes_infer",
+        "sgl_ops_transformer",
+        "sgl_ops_transformer_experimental",
+        "sgl_ops_transformer_dsv4",
+    ]
+    manifest = {
+        "arch_version": "3510",
+        "selection_kind": "all",
+        "operators": ["sample"],
+        "third_party": [{"name": name, "vendor_directory": name} for name in names],
+    }
+    path = tmp_path / "_build_manifest.json"
+    path.write_text(json.dumps(manifest))
+    for name in names:
+        library = tmp_path / "_cann/vendors" / name / "op_api/lib/libcust_opapi.so"
+        library.parent.mkdir(parents=True)
+        library.touch()
+    assert preflight.check_manifest(tmp_path)["arch"] == "3510"
+    library.unlink()
+    with pytest.raises(RuntimeError, match="Missing CANN vendor"):
+        preflight.check_manifest(tmp_path)
+    manifest["third_party"].pop()
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(RuntimeError, match="Incomplete"):
+        preflight.check_manifest(tmp_path)
+
+
+def test_check_ple_headers(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+
+    weights = {f"layer.ngram_embedding.shard_{i}.weight": torch.zeros((1, 2), dtype=torch.bfloat16) for i in range(128)}
+    save_file(weights, tmp_path / "model.safetensors")
+    index = {"weight_map": dict.fromkeys(weights, "model.safetensors")}
+    manifest = tmp_path / "model.safetensors.index.json"
+    manifest.write_text(json.dumps(index))
+    assert preflight.check_checkpoint(tmp_path)["ple_matrices"] == 128
+    index["weight_map"]["missing"] = "model.safetensors"
+    manifest.write_text(json.dumps(index))
+    with pytest.raises(ValueError, match="Missing 1 tensors"):
+        preflight.check_checkpoint(tmp_path)
+
+
+def test_step_verification_rejects_stale_weights_and_missing_decode(tmp_path):
+    log = tmp_path / "console.log"
+    evidence = 2 * [
+        f"UA_QWEN4_TRACE event=r3 rank=0 phase={phase} rows=90 layers=40 topk=8 pad=0" for phase in ("eval", "train")
+    ]
+    evidence.extend(
+        f"UA_QWEN4_TRACE event=ipc role={role} replica=0 version={v} buckets=4 leader_bytes=200"
+        for role in ("prefill", "decode")
+        for v in range(3)
+    )
+    for step in (1, 2):
+        fields = {
+            "training/global_step": step,
+            "rollout/moe/routed_experts_found": 1,
+            "rollout/moe/routed_expert_assignments": 320,
+            "actor/grad_norm": 0.3,
+            "actor/loss": 0.15,
+            "timing_s/update_actor": 8,
+            "timing_s/update_weights": 0.9,
+        }
+        for stat in ("trajectory_spans", "trajectory_staleness", "trajectory_staleness_worst"):
+            for key in ("min", "max"):
+                fields[f"training/off_policy/{stat}/{key}"] = f"np.float64({int(stat == 'trajectory_spans')}.0)"
+        evidence.append(f"step:{step} - " + " - ".join(f"{k}:{v}" for k, v in fields.items()))
+    log.write_text("\n".join(evidence))
+    assert not verify(log, "pd-train")["issues"]
+    log.write_text(
+        log.read_text()
+        .replace("role=decode", "role=prefill")
+        .replace("staleness/max:np.float64(0.0)", "staleness/max:1")
+    )
+    issues = verify(log, "pd-train")["issues"]
+    assert any("decode" in s for s in issues)
+    assert any("staleness" in s for s in issues)
+    log.write_text("\n".join(evidence[1:]) + "\nUA_QWEN4_TRACE event=ipc role=decode")
+    issues = verify(log, "pd-train")["issues"]
+    assert any("two R3 eval" in s for s in issues)
+    assert "Incomplete ipc trace" in issues

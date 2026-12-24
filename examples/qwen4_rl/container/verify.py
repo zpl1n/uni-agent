@@ -1,0 +1,80 @@
+"""Validate two synchronous Qwen4 updates from the actual verl console log."""
+
+import math
+import re
+from collections import Counter
+
+TRACE = re.compile(r"UA_QWEN4_TRACE event=(ipc|r3) (.*)")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _metrics(line):
+    fields = {}
+    for item in line.strip().split(" - "):
+        key, _, value = item.partition(":")
+        if value.startswith("np.") and "(" in value:
+            value = value.split("(", 1)[1].rstrip(")")
+        try:
+            fields[key.strip()] = float(value)
+        except ValueError:
+            continue
+    return fields
+
+
+def verify(log, stage):
+    """Require evidence of rollout routing and weight publication. Never infer success from exit status alone."""
+    steps = {}
+    published = set()
+    phases = Counter()
+    issues = []
+    with log.open(encoding="utf-8", errors="replace") as source:
+        for raw in source:
+            line = ANSI.sub("", raw)
+            if "training/global_step:" in line:
+                fields = _metrics(line)
+                if fields.get("training/global_step") in (1, 2):
+                    steps[int(fields["training/global_step"])] = fields
+            if trace := TRACE.search(line):
+                detail = dict(re.findall(r"(\w+)=(\w+)", trace.group(2)))
+                try:
+                    if trace.group(1) == "r3":
+                        if detail.get("layers") == "40" and detail.get("topk") == "8" and int(detail["rows"]) > 0:
+                            phases[detail["phase"]] += 1
+                    elif int(detail["buckets"]) > 0 and int(detail["leader_bytes"]) > 0:
+                        published.add((detail["role"], int(detail["replica"]), int(detail["version"])))
+                except (KeyError, ValueError):
+                    issues.append(f"Incomplete {trace.group(1)} trace")
+    kept = {}
+    for step in (1, 2):
+        if step not in steps:
+            issues.append(f"Missing step {step}")
+            continue
+        fields = steps[step]
+        expected = {"rollout/moe/routed_experts_found": 1}
+        for stat, target in [("trajectory_spans", 1), ("trajectory_staleness", 0), ("trajectory_staleness_worst", 0)]:
+            for bound in ("min", "max"):
+                expected[f"training/off_policy/{stat}/{bound}"] = target
+        positive = ["timing_s/update_actor", "timing_s/update_weights", "rollout/moe/routed_expert_assignments"]
+        finite = ["actor/grad_norm", "actor/loss" if "actor/loss" in fields else "actor/pg_loss"]
+        kept[step] = {}
+        for key in [*expected, *positive, *finite]:
+            value = fields.get(key, math.nan)
+            if (
+                not math.isfinite(value)
+                or (key in expected and value != expected[key])
+                or (key in positive and value <= 0)
+            ):
+                issues.append(f"Step {step} invalid or absent {key}={value}")
+            else:
+                kept[step][key] = value
+    if not any(s.get("actor/grad_norm", 0) > 0 for s in kept.values()):
+        issues.append("No nonzero actor gradient observed")
+    for phase in ("train", "eval"):
+        if phases[phase] < 2:
+            issues.append(f"Expected two R3 {phase} input traces, saw {phases[phase]}")
+    replicas = {"sglang": [("combined", 0), ("combined", 1)], "pd-train": [("prefill", 0), ("decode", 0)]}
+    for role, replica in replicas.get(stage, []):
+        for version in (0, 1, 2):
+            if (role, replica, version) not in published:
+                issues.append(f"No successful publication for {role} replica {replica} v{version}")
+    return {"steps": kept, "r3_input_phases": dict(phases), "ipc": sorted(published), "issues": issues}

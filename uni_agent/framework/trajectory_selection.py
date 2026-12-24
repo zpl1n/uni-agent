@@ -14,8 +14,8 @@ from dataclasses import dataclass
 
 from omegaconf import OmegaConf
 
+from uni_agent._verl_compat import load_extern_object
 from uni_agent.gateway.session import Trajectory
-from verl.utils.import_utils import load_extern_object
 
 logger = logging.getLogger(__name__)
 

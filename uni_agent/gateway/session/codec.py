@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
+from uni_agent.gateway.session.qwen4 import Qwen4ContinuousTokenBuilder
 from uni_agent.gateway.session.types import UnsupportedMediaError
 from uni_agent.gateway.utils import normalize_tool_arguments
 from verl.utils.tokenizer import normalize_token_ids
@@ -182,18 +183,26 @@ class MessageCodec:
 
             if normalized_model_type not in _MODEL_TYPE_TO_FAMILY:
                 ct_hf_model_type = "qwen3_5"
-        self._continuous_token_builder = create_continuous_token_builder(
-            tokenizer,
-            hf_model_type=ct_hf_model_type,
-            chat_template_kwargs=self._apply_chat_template_kwargs,
-            mm_processor_kwargs=self._mm_processor_kwargs,
-            processor=processor,
-        )
+        if normalized_model_type == "qwen4_moe":
+            self._continuous_token_builder = Qwen4ContinuousTokenBuilder(
+                tokenizer, chat_template_kwargs=self._apply_chat_template_kwargs
+            )
+        else:
+            self._continuous_token_builder = create_continuous_token_builder(
+                tokenizer,
+                hf_model_type=ct_hf_model_type,
+                chat_template_kwargs=self._apply_chat_template_kwargs,
+                mm_processor_kwargs=self._mm_processor_kwargs,
+                processor=processor,
+            )
         self._processor = processor
         self._vision_info_extractor = vision_info_extractor or self._default_vision_info_extractor
         self._vision_info_extractor_kwargs = dict(vision_info_extractor_kwargs or {})
         processing_class = processor if processor is not None else tokenizer
-        if normalized_model_type == "deepseek_v4":
+        if isinstance(self._continuous_token_builder, Qwen4ContinuousTokenBuilder):
+            self._generation_prompt = self._continuous_token_builder.generation_prompt
+            self._turn_separator = self._continuous_token_builder.turn_separator
+        elif normalized_model_type == "deepseek_v4":
             generation_prompt = "<｜Assistant｜>" + ("<think>" if deepseek_v4_thinking else "</think>")
             self._generation_prompt = normalize_token_ids(tokenizer.encode(generation_prompt, add_special_tokens=False))
             self._turn_separator = []
@@ -270,6 +279,8 @@ class MessageCodec:
         )
         if not has_media:
             return None, None
+        if isinstance(self._continuous_token_builder, Qwen4ContinuousTokenBuilder):
+            raise UnsupportedMediaError("Qwen4 Gateway currently supports text and tools only")
         if not self._continuous_token_builder.supports_multimodal():
             raise UnsupportedMediaError("image or video content requires a multimodal processor")
 
@@ -286,8 +297,10 @@ class MessageCodec:
         video_data: list[Any] | None = None,
     ) -> list[int]:
         """Build the initial runtime token stream."""
+        if not isinstance(self._continuous_token_builder, Qwen4ContinuousTokenBuilder):
+            messages = _normalize_messages_for_continuous_tokens(messages)
         return self._continuous_token_builder.build_initial_tokens(
-            _normalize_messages_for_continuous_tokens(messages),
+            messages,
             tools=tools,
             images=image_data,
             videos=video_data,
@@ -382,16 +395,17 @@ class MessageCodec:
             raise UnsupportedMediaError(
                 "Continuous Token context merging does not currently support incremental video data"
             )
-        force_system_anchor = any(message.get("role") == "system" for message in previous_messages) and not any(
-            message.get("role") == "user" for message in previous_messages
-        )
-        previous_messages = _normalize_messages_for_continuous_tokens(
-            previous_messages, force_system_anchor=force_system_anchor
-        )
-        updated_messages = _normalize_messages_for_continuous_tokens(
-            updated_messages, force_system_anchor=force_system_anchor
-        )
         builder = self._continuous_token_builder
+        if not isinstance(builder, Qwen4ContinuousTokenBuilder):
+            force_system_anchor = any(message.get("role") == "system" for message in previous_messages) and not any(
+                message.get("role") == "user" for message in previous_messages
+            )
+            previous_messages = _normalize_messages_for_continuous_tokens(
+                previous_messages, force_system_anchor=force_system_anchor
+            )
+            updated_messages = _normalize_messages_for_continuous_tokens(
+                updated_messages, force_system_anchor=force_system_anchor
+            )
         has_images = bool(image_data) or any(
             isinstance(block, dict) and block.get("type") in {"image", "image_url"}
             for message in updated_messages
@@ -504,8 +518,8 @@ class MessageCodec:
         parser_name: str,
     ) -> tuple[str, list[Any]]:
         """Parse tool calls with verl's built-in tool-parser registry."""
+        from uni_agent._verl_compat import OpenAIFunctionToolSchema
         from verl.experimental.agent_loop.tool_parser import ToolParser
-        from verl.tools.schemas import OpenAIFunctionToolSchema
 
         cache_key = ("verl", parser_name)
         parser = self._tool_parser_cache.get(cache_key) if self._enable_tool_parser_cache else None
@@ -546,37 +560,52 @@ class MessageCodec:
         stop_reason: str | None = None,
     ) -> tuple[dict[str, Any], str]:
         """Decode model output tokens into an assistant message and finish reason."""
-        if self._tool_parser_name and tools:
+        finish_reason = _FINISH_REASON_MAP.get(stop_reason, stop_reason) if stop_reason else "stop"
+        message: dict[str, Any] = {"role": "assistant"}
+        function_calls = []
+        builder = self._continuous_token_builder
+        if isinstance(builder, Qwen4ContinuousTokenBuilder):
+            if tools and self._tool_parser_name and self._tool_parser_name != "qwen4":
+                raise ValueError("qwen4_moe tool calls require actor_rollout_ref.rollout.multi_turn.format=qwen4")
+            parsed = builder.parse_response(
+                response_ids, parse_tools=bool(self._tool_parser_name and tools), truncated=finish_reason == "length"
+            )
+            message["content"] = parsed["content"] or ""
+            if parsed["reasoning_content"]:
+                message["reasoning_content"] = parsed["reasoning_content"]
+            function_calls = [SimpleNamespace(**call) for call in parsed["tool_calls"]]
+        elif self._tool_parser_name and tools:
             content, function_calls = await self._extract_tool_calls(
                 response_ids,
                 tools,
                 self._tool_parser_name,
             )
             if function_calls:
-                tool_calls = [
-                    {
-                        "id": f"call_{uuid4().hex[:8]}",
-                        "type": "function",
-                        "function": {
-                            "name": fc.name,
-                            "arguments": normalize_tool_arguments(fc.arguments),
-                        },
-                    }
-                    for fc in function_calls
-                ]
-                message = {
-                    "role": "assistant",
-                    "content": content or "",
-                    "tool_calls": tool_calls,
+                message["content"] = content or ""
+        if function_calls:
+            message["tool_calls"] = [
+                {
+                    "id": f"call_{uuid4().hex[:8]}",
+                    "type": "function",
+                    "function": {
+                        "name": fc.name,
+                        "arguments": normalize_tool_arguments(fc.arguments),
+                    },
                 }
-                return message, "tool_calls"
-        response_text = self._tokenizer.decode(response_ids, skip_special_tokens=True)
-        finish_reason = _FINISH_REASON_MAP.get(stop_reason, stop_reason) if stop_reason else "stop"
-        return {"role": "assistant", "content": response_text}, finish_reason
+                for fc in function_calls
+            ]
+            return message, "tool_calls"
+        if "content" not in message:
+            message["content"] = self._tokenizer.decode(response_ids, skip_special_tokens=True)
+        return message, finish_reason
 
     def canonicalize_message_for_prefix_comparison(self, message: dict[str, Any]) -> dict[str, Any]:
         """Canonicalize one message before session prefix comparison."""
         normalized = dict(message)
+        if isinstance(self._continuous_token_builder, Qwen4ContinuousTokenBuilder):
+            # Qwen4 orders parallel results using these IDs. Reusing a chain
+            # with different associations can change the rendered context.
+            return normalized
         normalized.pop("tool_call_id", None)
         tool_calls = normalized.get("tool_calls")
         if not isinstance(tool_calls, list):

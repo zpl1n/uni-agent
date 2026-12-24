@@ -17,14 +17,14 @@ from __future__ import annotations
 import ray
 from omegaconf import OmegaConf
 
+from uni_agent._verl_compat import load_class_from_fqn, tq
 from uni_agent.framework.base import AgentFramework
+from uni_agent.framework.framework import GatewayAgentFramework
 from uni_agent.gateway.config import GatewayActorConfig
 from uni_agent.gateway.manager import GatewayManager
 from uni_agent.rl_insight.adapter import init_rollout_trace_config
 from uni_agent.tracing import load_tracer, rl_insight_generation_tracer
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.import_utils import load_class_from_fqn
-from verl.utils.transferqueue_utils import tq
+from verl.utils import omega_conf_to_dataclass
 from verl.workers.config import HFModelConfig, RolloutConfig
 
 _DEFAULT_FRAMEWORK_CLASS = "uni_agent.framework.framework.GatewayAgentFramework"
@@ -111,12 +111,15 @@ def build_agent_framework(
     model_config: HFModelConfig = omega_conf_to_dataclass(config.actor_rollout_ref.model)
 
     framework_cls = load_class_from_fqn(str(af_cfg.get("framework_class_fqn", _DEFAULT_FRAMEWORK_CLASS)))
-    return framework_cls.from_config(
+    framework = framework_cls.from_config(
         config=config,
         gateway_manager=gateway_manager,
         processor=model_config.processor,
         reward_loop_worker_handles=reward_loop_worker_handles,
     )
+    if isinstance(framework, GatewayAgentFramework):
+        framework.configure_qwen4_routing_replay(config=config, hf_config=getattr(model_config, "hf_config", None))
+    return framework
 
 
 @ray.remote

@@ -1,0 +1,164 @@
+"""Check mounted Qwen4 tensors, model registration and runtime imports before GRPO."""
+
+import argparse
+import importlib
+import json
+import os
+import sys
+from collections import Counter
+from importlib import metadata
+from pathlib import Path
+
+
+def check_manifest(root):
+    manifest = json.loads((root / "_build_manifest.json").read_text())
+    expected = {
+        "sgl_cann_recipes_infer",
+        "sgl_ops_transformer",
+        "sgl_ops_transformer_experimental",
+        "sgl_ops_transformer_dsv4",
+    }
+    names = {entry["name"] for entry in manifest["third_party"]}
+    if manifest["arch_version"] != "3510" or manifest["selection_kind"] != "all" or names != expected:
+        raise RuntimeError(f"Incomplete Ascend 950DT operator build at {root}")
+    for item in manifest["third_party"]:
+        vendor = root / "_cann/vendors" / item["vendor_directory"]
+        if not (vendor / "op_api/lib/libcust_opapi.so").is_file():
+            raise RuntimeError(f"Missing CANN vendor library at {vendor}")
+    return {"arch": manifest["arch_version"], "operators": len(manifest["operators"]), "dependencies": sorted(names)}
+
+
+def check_kernel(devices):
+    dist = metadata.distribution("sgl-kernel-npu")
+    root = Path(dist.locate_file("sgl_kernel_npu")).resolve()
+    info = check_manifest(root)
+    if devices:
+        # Let the package register its bundled CANN vendors before the first NPU call.
+        loaded = importlib.import_module("sgl_kernel_npu")
+        if Path(loaded.__file__).resolve().parent != root:
+            raise RuntimeError(f"Unexpected kernel import: {loaded.__file__}")
+    else:
+        # Python module initialization probes the device. Check the shared object separately.
+        import torch
+        import torch_npu  # noqa: F401
+
+        torch.ops.load_library(str(root / "lib/libsgl_kernel_npu.so"))
+    return dict(info, version=dist.version, wheel_sha256=os.getenv("UA_KERNEL_SHA256"))
+
+
+def check_checkpoint(model):
+    """Read the safetensors headers without materializing the model or allocating HBM."""
+    from safetensors import safe_open
+
+    mapping = json.loads((model / "model.safetensors.index.json").read_text())["weight_map"]
+    shards = set(mapping.values())
+    dtypes = Counter()
+    seen = set()
+    ple = 0
+    for name in sorted(shards):
+        path = model / name
+        if not path.resolve().is_relative_to(model.resolve()):
+            raise ValueError(f"Shard outside checkpoint directory: {name}")
+        with safe_open(path, framework="pt", device="cpu") as weights:
+            for key in weights.keys():
+                if mapping.get(key) != name or key in seen:
+                    raise ValueError(f"Unexpected index entry for {key} in {name}")
+                seen.add(key)
+                tensor = weights.get_slice(key)
+                dtype = tensor.get_dtype()
+                dtypes[dtype] += 1
+                if ".ngram_embedding.shard_" in key:
+                    if dtype != "BF16" or len(tensor.get_shape()) != 2:
+                        raise ValueError(f"Expected a BF16 PLE matrix for {key}")
+                    ple += 1
+    if seen != set(mapping) or ple != 128:
+        raise ValueError(f"Missing {len(set(mapping) - seen)} tensors, found {ple} PLE matrices (expected 128)")
+    return dict(tensors=len(seen), shards=len(shards), dtypes=dict(dtypes), ple_matrices=ple)
+
+
+def check_imports(backend, devices):
+    modules = [
+        "torch",
+        "torch_npu",
+        "transformers",
+        "ray",
+        "tensordict",
+        "transfer_queue",
+        "verl",
+        "fsdp_turbo",
+        "uni_agent.framework.entry",
+        "verl.trainer.main_ppo",
+        "verl.workers.engine.fsdp.fsdp_turbo_impl",
+    ]
+    if backend == "vllm":
+        modules.extend(["vllm", "vllm_ascend", "vllm_ascend.vllm_ascend_C"])
+        if devices:
+            modules.append("verl.workers.rollout.vllm.vllm_async_server")
+    else:
+        modules.extend(["sglang", "mooncake.engine", "memfabric_hybrid", "torch_memory_saver"])
+        if devices:
+            modules.extend(
+                [
+                    "sgl_kernel_npu",
+                    "sglang.srt.hardware_backend.npu.attention.qsa",
+                    "sglang.srt.hardware_backend.npu.attention.ascend_gdn_backend",
+                    "verl.workers.rollout.sglang.async_sglang_server",
+                    "verl.workers.rollout.sglang.sglang_rollout",
+                ]
+            )
+    versions = {}
+    for module in modules:
+        loaded = importlib.import_module(module)
+        versions[module] = str(getattr(loaded, "__version__", None) or loaded.__file__)
+    for module, folder in [("verl", "verl-qwen4"), ("fsdp_turbo", "FSDPTurbo"), ("sglang", "sglang")]:
+        if module in modules and not Path(sys.modules[module].__file__).resolve().is_relative_to(Path("/ua") / folder):
+            raise RuntimeError(f"Unexpected {module} import path: {sys.modules[module].__file__}")
+    if devices:
+        npu = sys.modules["torch"].npu
+        if not npu.is_available() or npu.device_count() != 8:
+            raise RuntimeError("Expected eight visible NPUs")
+        versions["devices"] = [npu.get_device_name(i) for i in range(8)]
+    return versions
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=("vllm", "sglang"), required=True)
+    parser.add_argument("--model", type=Path, default=Path("/model"))
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--devices", action="store_true", help="also load modules requiring live NPU hardware")
+    parser.add_argument("--kernel", action="store_true", help="verify the 3510 wheel and load its native library")
+    args = parser.parse_args()
+    report = {
+        "backend": args.backend,
+        "hardware_check": args.devices,
+        "cann": str(Path("/usr/local/Ascend/cann").resolve()),
+    }
+    if args.kernel:
+        report["kernel"] = check_kernel(args.devices)
+    report["imports"] = check_imports(args.backend, args.devices)
+    report["checkpoint"] = check_checkpoint(args.model)
+    from fsdp_turbo.models.utils import get_model_by_name
+    from transformers import AutoConfig, AutoTokenizer
+
+    config = AutoConfig.from_pretrained(args.model, trust_remote_code=True, local_files_only=True)
+    if config.model_type != "qwen4_moe" or getattr(config, "quantization_config", None):
+        raise ValueError("Expected non-quantized Qwen4 MoE")
+    report["turbo_model"] = get_model_by_name(config.model_type).__name__
+    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True, local_files_only=True)
+    question = "What is the remainder when 1234 is divided by 3? Reply with just the digit."
+    ids = tokenizer.apply_chat_template(
+        [{"role": "user", "content": question}], tokenize=True, add_generation_prompt=True, reasoning_effort="off"
+    )
+    report["tokenizer"] = type(tokenizer).__name__
+    report["prompt_tokens"] = len(ids)
+    report["python"] = sys.version.split()[0]
+    report["visible"] = os.getenv("ASCEND_RT_VISIBLE_DEVICES")
+    args.output.mkdir(parents=True, exist_ok=True)
+    (args.output / "prompt.json").write_text(json.dumps(ids))
+    (args.output / "preflight.json").write_text(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()
