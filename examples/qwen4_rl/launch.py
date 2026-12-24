@@ -12,6 +12,7 @@ ROOT = HERE.parents[1]
 RECIPE = "examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh"
 DEFAULT_TASK = ROOT / "examples/quickstart/training/task_config_react.yaml"
 PATCHES = (
+    "verl-moe-metrics.patch",
     "verl-ray-env.patch",
     "verl-sglang-pd-lifecycle.patch",
     "verl-sglang-pd-routes.patch",

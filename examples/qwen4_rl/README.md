@@ -1,6 +1,6 @@
 # 在 Uni-Agent 上开发 Qwen4-35B-A3B 的 Ascend RL
 
-本目录提供 GRPO 配置、版本检查、SGLang PD 对照工具和适配 [verl #9338](https://github.com/verl-project/verl/pull/9338) 的六个补丁。首轮范围为单机、文本工具调用、BF16、冻结 Host VP 词表、R3 专家路由回放。默认用 SGLang 生成、FSDP-Turbo 训练，vLLM-Ascend 用于对照。
+本目录提供 GRPO 配置、版本检查、SGLang PD 对照工具和适配 [verl #9338](https://github.com/verl-project/verl/pull/9338) 的七个补丁。首轮范围为单机、文本工具调用、BF16、冻结 Host VP 词表、R3 专家路由回放。默认用 SGLang 生成、FSDP-Turbo 训练，vLLM-Ascend 用于对照。
 
 ## 延长训练
 
@@ -35,7 +35,7 @@ git -C ../sglang apply --whitespace=error-all "$PWD"/examples/qwen4_rl/patches/s
 
 以下命令在 Uni-Agent 仓库根目录执行。将 `verl-qwen4`、`FSDPTurbo` 和 `sglang` 作为同级目录，分别使用 [verl #9338](https://github.com/verl-project/verl/pull/9338)、[FSDPTurbo](https://gitcode.com/Ascend/FSDPTurbo) 和 [SGLang](https://github.com/sgl-project/sglang)。保留原始 `verl` 子模块供回归比较。
 
-在独立的 `verl-qwen4` 中检出 `b7288f3c`，初始化其子模块。仅在干净的副本中应用下列六份补丁。`--check-sources` 默认核验 PR 基线及六份补丁的反向校验，并可读取用户自行提供的 `sources.lock.json`。
+在独立的 `verl-qwen4` 中检出 `b7288f3c`，初始化其子模块。仅在干净的副本中应用下列七份补丁。`--check-sources` 默认核验 PR 基线及七份补丁的反向校验，并可读取用户自行提供的 `sources.lock.json`。
 
 ```bash
 git -C ../verl-qwen4 apply --check --whitespace=error-all "$PWD"/examples/qwen4_rl/patches/*.patch
@@ -111,6 +111,7 @@ git -C verl-qwen4 diff fd999d4a b7288f3c | git -C uni-agent/verl apply --check -
 5. [路由补丁](patches/verl-sglang-pd-routes.patch) 在 `SGLangHttpServer._generate_disaggregated` 等待放行，`generate` 返回 P 的专家 ID。`join_pd_outputs` 校验派发和两端版本，按 `prompt_len + output_len - 1` 拼接。**首个生成 token 和它的 logprob 已在 D 返回值中**，只需补回 P 路由，重复拼接 token 会破坏训练对齐。
 6. [拓扑补丁](patches/verl-sglang-npu-topology.patch) 为显式开启的 Qwen4 NPU PD 启动分配两组物理卡，检查节点、TP/DP/PP、网络和设备序号。Ray 回调线程的当前设备可能默认为 0，不能据此判断训练进程的设备。
 7. [跟踪补丁](patches/verl-sglang-trace.patch) 记录 FSDP-Turbo 每次切换 eval/train 后首个 packed 输入的路由形状。[Ray 补丁](patches/verl-ray-env.patch) 在 `ray.init` 前解析 `oc.env`，把实际模块路径、跟踪开关和 PD 网络变量传给 worker。
+8. [MoE 统计补丁](patches/verl-moe-metrics.patch) 按每条提示词的实际长度提取 V1 右补齐批次的响应路由，跳过末尾未送回模型的 token。有效位置的非法专家编号仍会触发告警。此改动仅影响指标计算。
 
 ## SGLang PD 与两代 NPU 的缺口
 

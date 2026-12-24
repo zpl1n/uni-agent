@@ -1,0 +1,95 @@
+diff --git a/verl/trainer/ppo/metric_utils.py b/verl/trainer/ppo/metric_utils.py
+--- a/verl/trainer/ppo/metric_utils.py
++++ b/verl/trainer/ppo/metric_utils.py
+@@ -205,6 +205,7 @@
+ def _compute_rollout_moe_load_counts(
+     routed_experts: torch.Tensor | None,
+     response_mask: torch.Tensor | None,
+     num_experts: int | None,
++    prompt_lengths: torch.Tensor | None = None,
+ ) -> torch.Tensor | None:
+     """Count routed experts in response tokens as [num_layers, num_experts].
+@@ -236,6 +237,5 @@
+         return None
+
+-    response_routed_experts = routed_experts[:, -response_len:]
+-    response_mask = response_mask.to(device=response_routed_experts.device, dtype=torch.bool)
++    response_mask = response_mask.to(device=routed_experts.device, dtype=torch.bool)
+     # The final response token is sampled but never fed back through the model,
+     # so it has no routing record; its slot holds filler from batch assembly
+@@ -249,5 +249,15 @@
+     is_last_valid = (positions.unsqueeze(0) == last_valid.unsqueeze(1)) & has_valid.unsqueeze(1)
+     response_mask = response_mask & ~is_last_valid
+-    selected = response_routed_experts[response_mask]
++    if prompt_lengths is None:
++        # Legacy batches left-pad the prompts to a common width.
++        selected = routed_experts[:, -response_len:][response_mask]
++    else:
++        # V1 right-pads each prompt + response as a single sequence. A common
++        # suffix can select prompt tokens or the terminal -1 sentinel instead.
++        offsets = prompt_lengths.to(device=routed_experts.device, dtype=torch.long)
++        if offsets.shape != (routed_experts.size(0),) or (offsets < 0).any():
++            raise ValueError("Expected one nonnegative prompt length per trajectory")
++        rows, cols = response_mask.nonzero(as_tuple=True)
++        selected = routed_experts[rows, offsets[rows] + cols]
+     selected = selected.detach().to(device="cpu", dtype=torch.long)
+     if selected.numel() == 0:
+@@ -323,5 +333,6 @@
+     updated_moe_lb_metrics = accumulator.update(
+         routed_experts=metrics_batch.batch.get("routed_experts", None),
+         response_mask=metrics_batch.batch.get("response_mask", None),
++        prompt_lengths=metrics_batch.batch.get("prompt_length", None),
+     )
+     if global_steps % moe_lb_metrics_interval != 0:
+@@ -388,5 +399,6 @@
+         routed_experts: torch.Tensor | None,
+         response_mask: torch.Tensor | None,
+         num_experts: int | None = None,
++        prompt_lengths: torch.Tensor | None = None,
+     ) -> bool:
+         if num_experts is None:
+@@ -394,6 +406,7 @@
+         load_counts = _compute_rollout_moe_load_counts(
+             routed_experts=routed_experts,
+             response_mask=response_mask,
+             num_experts=num_experts,
++            prompt_lengths=prompt_lengths,
+         )
+         if load_counts is None:
+diff --git a/tests/trainer/ppo/test_rollout_moe_lb_metrics_on_cpu.py b/tests/trainer/ppo/test_rollout_moe_lb_metrics_on_cpu.py
+--- a/tests/trainer/ppo/test_rollout_moe_lb_metrics_on_cpu.py
++++ b/tests/trainer/ppo/test_rollout_moe_lb_metrics_on_cpu.py
+@@ -177,2 +177,33 @@
++def test_v1_moe_metrics_at_mixed_prompt_boundary():
++    lengths = torch.tensor([46] * 2 + [47] * 30)
++    routes = torch.zeros(32, 49, 40, 8, dtype=torch.int32)
++    routes[torch.arange(32), lengths] = torch.arange(8, dtype=routes.dtype).expand(32, 40, 8)
++    routes[torch.arange(32), lengths + 1] = -1
++    batch = SimpleNamespace(
++        batch={
++            "prompt_length": lengths.float(),
++            "response_mask": torch.ones(32, 2, dtype=torch.bool),
++            "routed_experts": routes,
++        }
++    )
++    accumulator = RolloutMoELoadBalanceMetricsAccumulator(model_config={"num_experts": 256})
++    metrics = compute_moe_lb_metrics(batch, moe_lb_metrics_interval=1, global_steps=1, accumulator=accumulator)
++    assert metrics["rollout/moe/routed_expert_assignments"] == 32 * 40 * 8
++    assert metrics["rollout/moe/routed_experts_found"] == 1
++    routes[0, 46, 0, 0] = -1
++    metrics = compute_moe_lb_metrics(batch, moe_lb_metrics_interval=1, global_steps=2, accumulator=accumulator)
++    assert metrics["rollout/moe/routed_experts_found"] == 0
++
++
++def test_v1_moe_metrics_skip_prompts_padding_and_masked_tokens():
++    # The first sample has a shorter response and the second has a masked turn.
++    routes = torch.tensor([[3, 3, 3, 1, -1, 0], [3, 3, 1, 3, 2, -1]]).view(2, 6, 1, 1)
++    mask = torch.tensor([[1, 1, 0, 0], [1, 0, 1, 1]])
++    counts = metric_utils._compute_rollout_moe_load_counts(
++        routes, mask, num_experts=4, prompt_lengths=torch.tensor([3, 2])
++    )
++    assert counts.tolist() == [[0, 2, 1, 0]]
++
++
+ def test_compute_moe_lb_metrics_accumulates_until_interval():
+     accumulator = RolloutMoELoadBalanceMetricsAccumulator(model_config={"num_experts": 2})
