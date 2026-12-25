@@ -21,6 +21,7 @@ def test_preview_does_not_touch_devices_or_read_model(monkeypatch, capsys):
     pd.main(ARGS)
     plan = json.loads(capsys.readouterr().out)
     assert plan["tokens"] == [1, 16]
+    assert "--mem-fraction-static" not in plan["services"]["reference"]["cmd"]
     assert plan["tent"]["policy"][0]["transports"] == ["memfabric"]
     assert not plan["tent"]["transports"]["tcp"]["enable"]
     assert plan["tent"]["rpc_server_hostname"] == ARGS[-1]
@@ -332,3 +333,20 @@ def test_reference_retry_revalidates_cached_evidence(monkeypatch, tmp_path):
     assert pd.reference_path(args, [3], service) != cache
     args.switch_mode = None
     assert pd.reference_path(args, [3], service) is None
+
+
+def test_static_memory_fraction_applies_to_every_role(capsys):
+    pd.main([*ARGS, "--switch-mode", "rebalance", "--mem-fraction-static", "0.93", "--mf-protocol", "device_sdma"])
+    services = json.loads(capsys.readouterr().out)["services"]
+    assert set(services) == {"reference", "prefill", "decode", "flex"}
+    for name, service in services.items():
+        cmd = service["cmd"]
+        assert cmd[cmd.index("--mem-fraction-static") + 1] == "0.93"
+        if name != "reference":
+            assert service["env"]["MF_PROTOCOL"] == "device_sdma"
+
+
+@pytest.mark.parametrize("value", ["0", "1", "-1", "nan", "inf"])
+def test_invalid_static_memory_fraction(value):
+    with pytest.raises(SystemExit):
+        pd.main([*ARGS, "--mem-fraction-static", value])

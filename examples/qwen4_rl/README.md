@@ -49,7 +49,7 @@ python3 examples/qwen4_rl/launch.py --dry-run --pd --smoke-dir "$SMOKE_DIR" --pd
 - 独立推理从 [pd_service.py](pd_service.py) 的 `switch_roles()` 发起预检和提交。每个实例使用独立的临时管理密钥，管理请求走本机 `/pd_role_switch`。切换结束后，`verify_topology()` 对每一对 P、D 单独发请求。
 - 训练从 [launch.py](launch.py) 的 `--pd-switch` 进入。[sglang_pd_replica.py](https://github.com/zpl1n/verl/blob/8fcdb48397b35bd8c56e47837becabd6e9d33deb/verl/workers/rollout/sglang/sglang_pd_replica.py) 为每个实例分配独立的 Bootstrap 端口。每个物理实例对应固定的权重刷新通道。
 - [PDRouteTable](https://github.com/zpl1n/verl/blob/8fcdb48397b35bd8c56e47837becabd6e9d33deb/verl/workers/rollout/sglang/utils/pd_switch.py) 在新权重版本的第一个请求到来时检查在途请求数，由 [async_sglang_server.py](https://github.com/zpl1n/verl/blob/8fcdb48397b35bd8c56e47837becabd6e9d33deb/verl/workers/rollout/sglang/async_sglang_server.py) 核对所有实例的版本和角色，直接调用 SGLang 的 `pd_role_switch()`。全部提交成功后更新路由表，按当前 P 的端口派发请求。若预检或提交失败，拒绝继续派发。
-- SGLang 的 [handle_pd_role_switch()](https://github.com/zpl1n/sglang/blob/9c1774475f450dba05f922a8db297a31bde06795/python/sglang/srt/disaggregation/role_switch.py) 已实现角色切换。新增的 NPU 分支在显式关闭 Decode 计算图时跳过图内存检查和捕获，保持 eager 执行。
+- SGLang 的 [handle_pd_role_switch()](https://github.com/zpl1n/sglang/blob/c7fd3829cc6946510faaab08ba1734ea62be934d/python/sglang/srt/disaggregation/role_switch.py) 已实现角色切换。新增的 NPU 分支在显式关闭 Decode 计算图时跳过图内存检查和捕获，保持 eager 执行。
 - [sglang_rollout.py](https://github.com/zpl1n/verl/blob/8fcdb48397b35bd8c56e47837becabd6e9d33deb/verl/workers/rollout/sglang/sglang_rollout.py) 记录物理实例编号和已确认的权重版本。[verify.py](container/verify.py) 核对每个版本的实际请求配对、完成数、权重发布、R3 回放和训练指标。FSDP-Turbo 的权重更新接口保持不变。
 
 ### Qwen4-35B-A3B 单机实测
@@ -73,6 +73,29 @@ python3 examples/qwen4_rl/launch.py --dry-run --pd --smoke-dir "$SMOKE_DIR" --pd
 
 两个实例都确认了 v0 到 v3 的权重。每步的训练与评估均记录了 40 层、top-8 的 R3 输入，最大轨迹滞后为 0。容器退出码为 0，退出期间的设备查询超时触发了重复调度。用同一版 `verify()` 复核完整训练日志，未发现异常。守护程序现会在设备查询返回后复查容器进程的退出状态。四实例 `pd-train-rebalance` 尚未完成实卡验证。
 
+### A3 独立推理
+
+A3 的八张物理卡各含两个芯片。启动器读取整机的健康状态、物理 ID 和进程表，连续三次确认全部空闲后只向容器映射一组八个芯片。用 `--first-device 0` 或 `--first-device 8` 指定该组的起始物理 ID。容器内两种配置都使用逻辑 ID 0–7。若驱动提示命名空间冲突，进程表为空也无法确认该组已释放。保持原有设备共享配置，等待设备释放或选择已获授权的空闲组。
+
+工作区应包含 `uni-agent/examples/qwen4_rl` 和 `sglang/python`。使用含 CANN、PyTorch、torch_npu 和 A3 算子的 SGLang 镜像，镜像入口需能执行 `python3`。缺少依赖时，可用 `--wheels` 指向仅含所需兼容 wheel 的目录，容器内通过 `--no-index --no-deps` 安装。镜像与模型文件保持不变。
+
+```bash
+python3 examples/qwen4_rl/container/a3.py pd-rebalance \
+  --workspace "$WORKSPACE" --model "$MODEL" --image "$IMAGE" \
+  --first-device 8 --wheels "$WHEELS" --window-minutes 60 \
+  --kernel-source "$WORKSPACE/sgl-kernel-npu"
+```
+
+默认打印命令，加入 `--run` 后执行。将阶段改为 `check` 可只核验设备、权重和分词器，`pd-swap` 使用两组 TP4。时间窗口包含等待空闲和运行时间。若检测到外部 NPU 进程或无法确认设备状态，守护程序只按本次创建的容器 ID 与名称核对并停止自有容器，写入 `yielded` 后退出。
+
+三实例 TP2 实验在 64 GiB 芯片上加载权重后占用约 53 GiB，默认静态显存比例不足以分配 KV 缓存。A3 的 `pd-rebalance` 对参考服务和全部实例统一设置 `--mem-fraction-static 0.93`。A5 的默认配置保持不变。
+
+若镜像自带完整的 2201 原生库，但缺少 Qwen4 的 Python 和 Triton 接口，可用 `--kernel-source` 指向 [sgl-kernel-npu 的已验证源码版本](https://github.com/sgl-project/sgl-kernel-npu/tree/c80ddd5a04ecabf4fc46a15b8dc841dd6f4c58d3)。容器将 Python 源码复制到临时用户目录，链接镜像内的原生库和算子清单。该选项不编译或替换原生库，原生接口仍须与该源码兼容。已包含完整算子和接口的镜像可以省略此选项。
+
+A3 的 CGDR 算子要求 BF16 循环状态。启动器对本轮的所有实例设置 `SGLANG_MAMBA_SSM_DTYPE=bfloat16`。SGLang 在 2201 架构上用 FP32 复现压缩 KV 的 E4M3FN 缩放因子舍入。若缺少 GBSA 调度接口，`SGLANG_NPU_QSA_EAGER_FIA=1` 使用逐请求掩码注意力。该路径需要同步可见长度，限 eager 执行。以上配置用于同精度、同硬件的正确性对照，跨设备的精度和性能需另行评估。Mooncake 通过 `device_sdma` 请求本机传输，实际使用的传输后端以服务日志为准。
+
+单机三实例实测使用 45 token 输入，每个布局的两组 P/D 配对分别生成 1 和 16 个 token。第三个 TP2 实例 D → P 用时 15.06 s，P → D 用时 3.30 s。三个服务的进程 ID 保持不变。12 次输出的首 token、生成 ID 和专家路由均与同配置的 TP2 参考服务一致，最大 logprob 绝对差为 0。六个 TP 进程均记录了 MemFabric 以 `device_sdma` 初始化成功。以上数据只覆盖一次无在途请求的往返切换。
+
 ## 源码准备
 
 Uni-Agent 维护任务、Gateway、训练入口和端到端验收。[sources.lock.json](sources.lock.json) 按完整 Git 提交锁定两个独立仓库，分支名仅用于首次获取代码。两份源码与 `uni-agent` 目录同级。
@@ -80,7 +103,7 @@ Uni-Agent 维护任务、Gateway、训练入口和端到端验收。[sources.loc
 | 工作目录 | 锁定提交 | 维护范围 |
 | --- | --- | --- |
 | `../verl-qwen4` | [zpl1n/verl · 8fcdb483](https://github.com/zpl1n/verl/commit/8fcdb48397b35bd8c56e47837becabd6e9d33deb) | 基于 [verl #9338](https://github.com/verl-project/verl/pull/9338) 的 NPU PD 调度、按版本切换角色、R3、权重同步和 MoE 统计 |
-| `../sglang` | [zpl1n/sglang · 9c177447](https://github.com/zpl1n/sglang/commit/9c1774475f450dba05f922a8db297a31bde06795) | Ascend GDN 分块缓冲区沿用循环状态的精度，另保留切换到 Decode 时显式关闭计算图的设置 |
+| `../sglang` | [zpl1n/sglang · c7fd3829](https://github.com/zpl1n/sglang/commit/c7fd3829cc6946510faaab08ba1734ea62be934d) | Ascend GDN 分块缓冲区沿用循环状态的精度，另保留切换到 Decode 时显式关闭计算图的设置 |
 
 从 Uni-Agent 根目录执行下列命令，在空的同级目录中准备依赖。已有本地修改的工作树应先保存改动。vLLM 对照可省略 SGLang。训练使用独立的 `verl-qwen4`，仓库原有的 `verl` 子模块继续用于兼容性回归。
 
@@ -91,7 +114,7 @@ git -C ../verl-qwen4 checkout --detach 8fcdb48397b35bd8c56e47837becabd6e9d33deb
 git -C ../verl-qwen4 submodule update --init recipe
 
 git clone --branch "$branch" --single-branch https://github.com/zpl1n/sglang.git ../sglang
-git -C ../sglang checkout --detach 9c1774475f450dba05f922a8db297a31bde06795
+git -C ../sglang checkout --detach c7fd3829cc6946510faaab08ba1734ea62be934d
 ```
 
 训练还需在 `../FSDPTurbo` 准备 [Ascend/FSDPTurbo](https://gitcode.com/Ascend/FSDPTurbo) 的 `c39973e8d6ed9090dccdd2c4e11a66eee53f7fae` 版本。运行 `--check-sources` 会核对源码目录、远端 URL 和提交号。可以保留上游 `origin`，将 fork 添加为另一个远端。检查过程只读，`modified` 表示有本地改动。
@@ -163,16 +186,16 @@ python3 examples/qwen4_rl/launch.py --run --backend sglang \
 
 ## SGLang PD 与两代 NPU 的缺口
 
-在 [对应版本的 SGLang](https://github.com/zpl1n/sglang/tree/9c1774475f450dba05f922a8db297a31bde06795/python/sglang/srt) 下沿 `python/sglang/srt` 跟踪。P 和 D 使用同一组 bootstrap host、port 和随机 room。KV、模型运行状态、首 token 元数据和 RL 路由有不同的传输路径，必须分别校验。
+在 [对应版本的 SGLang](https://github.com/zpl1n/sglang/tree/c7fd3829cc6946510faaab08ba1734ea62be934d/python/sglang/srt) 下沿 `python/sglang/srt` 跟踪。P 和 D 使用同一组 bootstrap host、port 和随机 room。KV、模型运行状态、首 token 元数据和 RL 路由有不同的传输路径，必须分别校验。
 
 | 对象 | 代码位置 | 检查方法 |
 | --- | --- | --- |
 | KV 页及跨请求状态 | `mem_cache/static_kv_storage.py::_static_state_entries`、`mem_cache/memory_pool.py::_iter_transfer_state_entries`、`disaggregation/utils.py::setup_state_kv_args` | 比较 P/D 的层与 buffer 顺序、页大小、dtype、条目数。`MAMBA` 覆盖 GDN 和 PLE 所需的历史状态。每个请求的卷积、n-gram 历史与训练时冻结的词表权重分开验证。 |
 | QSA 未完成压缩的状态 | `mem_cache/qsa_kv_pool.py::get_qsa_pending_state_buf_infos`、`disaggregation/decode.py::state_transfer_payloads` | `QSA_PENDING` 保存请求对应的 K 和 RoPE 位置环形缓冲，覆盖压缩边界前后及部分尾块。 |
 | QSA 已压缩状态 | `get_qsa_compressed_state_buf_infos`、`disaggregation/mooncake/conn.py::maybe_send_extra` | `QSA_COMPRESSED` 按 KV 页索引。两类 QSA 都要求索引精确匹配，不允许静默截短或按普通 K/V 对半分。 |
-| 首 token 和采样元数据 | `disaggregation/prefill.py::_send_kv`、`disaggregation/decode.py::_commit_transfer_to_req` | 比较短答、长答和首 token 即结束的采样 ID、logprob。专家路由另走 P/D 返回值，参考 [SGLang 路由测试](https://github.com/zpl1n/sglang/blob/9c1774475f450dba05f922a8db297a31bde06795/test/registered/unit/disaggregation/test_pd_decode_routed_experts.py)。 |
+| 首 token 和采样元数据 | `disaggregation/prefill.py::_send_kv`、`disaggregation/decode.py::_commit_transfer_to_req` | 比较短答、长答和首 token 即结束的采样 ID、logprob。专家路由另走 P/D 返回值，参考 [SGLang 路由测试](https://github.com/zpl1n/sglang/blob/c7fd3829cc6946510faaab08ba1734ea62be934d/test/registered/unit/disaggregation/test_pd_decode_routed_experts.py)。 |
 
-[SGLang PD 文档](https://github.com/zpl1n/sglang/blob/9c1774475f450dba05f922a8db297a31bde06795/docs/docs/advanced_features/pd_disaggregation.mdx) 描述了两种设备可用的传输组件。下列两种 MemFabric 配置仍需分别实测。公开模型推理和通用 NPU PD 用例不能证明 Qwen4 多轮 RL 正确。
+[SGLang PD 文档](https://github.com/zpl1n/sglang/blob/c7fd3829cc6946510faaab08ba1734ea62be934d/docs/docs/advanced_features/pd_disaggregation.mdx) 描述了两种设备可用的传输组件。下列两种 MemFabric 配置仍需分别实测。公开模型推理和通用 NPU PD 用例不能证明 Qwen4 多轮 RL 正确。
 
 | 环境 | 首轮通信选择 | 待补齐的证据 |
 | --- | --- | --- |

@@ -1,4 +1,4 @@
-"""Compare SGLang reference, static PD and in-process PD role switches on Ascend 950DT."""
+"""Compare SGLang reference, static PD and in-process PD role switches on Ascend."""
 
 import argparse
 import hashlib
@@ -106,6 +106,9 @@ def plan(args, directory):
             "--max-running-requests",
             "4",
         ]
+        fraction = getattr(args, "mem_fraction_static", None)
+        if fraction is not None:
+            cmd.extend(("--mem-fraction-static", str(fraction)))
         if role != "reference":
             env.update(
                 SGLANG_HOST_IP=args.rpc_host,
@@ -114,7 +117,7 @@ def plan(args, directory):
                 ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE="true",
                 MC_USE_TENT="1",
                 MC_TENT_CONF=str(directory / "tent.json"),
-                MF_PROTOCOL="device_urma",
+                MF_PROTOCOL=getattr(args, "mf_protocol", "device_urma"),
                 MF_TRANSFER_TIMEOUT="10000",
                 # Use the rank's physical ID in the full 0..7 namespace.
                 ASCEND_NPU_PHY_ID="-1",
@@ -404,15 +407,19 @@ def main(argv=None):
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--input-ids", type=Path, required=True, help="JSON array of text token IDs")
     parser.add_argument("--rpc-host", help="local IPv4 address reachable by all MemFabric ranks")
+    parser.add_argument("--mf-protocol", choices=("device_urma", "device_sdma"), default="device_urma")
     parser.add_argument("--log-dir", type=Path, default=Path("pd-logs"))
     parser.add_argument("--tokens", nargs="+", type=int, default=[1, 16])
     parser.add_argument("--context-length", default=8192, type=int)
+    parser.add_argument("--mem-fraction-static", type=float, help="same static memory fraction for all roles")
     parser.add_argument("--base-port", default=30000, type=int, help="first consecutive HTTP port")
     parser.add_argument("--bootstrap-port", default=8998, type=int)
     parser.add_argument("--startup-timeout", default=1800, type=int)
     parser.add_argument("--timeout", default=300, type=int, help="timeout per /generate request")
     parser.add_argument("--max-logprob-diff", type=float, help="fail if exceeded, otherwise report only")
     args = parser.parse_args(argv)
+    if args.mem_fraction_static is not None and not 0 < args.mem_fraction_static < 1:
+        parser.error("--mem-fraction-static must be between 0 and 1")
     if min(*args.tokens, args.context_length, args.timeout, args.startup_timeout) < 1:
         parser.error("Token counts, context length and timeouts must be positive")
     if args.switch_cycles < 1 or (args.switch_cycles != 1 and not args.switch_mode):

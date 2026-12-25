@@ -92,7 +92,7 @@ def test_job_exit_during_telemetry_timeout(monkeypatch, status):
     def finish(code):
         job.returncode = code
 
-    def snapshot(cid, previous):
+    def snapshot(cid, previous, read):
         finish(status)
         return None, set()
 
