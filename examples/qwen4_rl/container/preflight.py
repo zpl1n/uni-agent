@@ -10,7 +10,7 @@ from importlib import metadata
 from pathlib import Path
 
 
-def check_manifest(root):
+def check_manifest(root, arch="3510"):
     manifest = json.loads((root / "_build_manifest.json").read_text())
     expected = {
         "sgl_cann_recipes_infer",
@@ -19,8 +19,12 @@ def check_manifest(root):
         "sgl_ops_transformer_dsv4",
     }
     names = {entry["name"] for entry in manifest["third_party"]}
-    if manifest["arch_version"] != "3510" or manifest["selection_kind"] != "all" or names != expected:
-        raise RuntimeError(f"Incomplete Ascend 950DT operator build at {root}")
+    if arch == "2201":
+        expected.remove("sgl_cann_recipes_infer")
+    elif arch != "3510":
+        raise ValueError(f"Unknown operator architecture {arch}")
+    if manifest["arch_version"] != arch or manifest["selection_kind"] != "all" or names != expected:
+        raise RuntimeError(f"Incomplete Ascend {arch} operator build at {root}")
     for item in manifest["third_party"]:
         vendor = root / "_cann/vendors" / item["vendor_directory"]
         if not (vendor / "op_api/lib/libcust_opapi.so").is_file():
@@ -28,15 +32,19 @@ def check_manifest(root):
     return {"arch": manifest["arch_version"], "operators": len(manifest["operators"]), "dependencies": sorted(names)}
 
 
-def check_kernel(devices):
+def check_kernel(devices, arch="3510"):
     dist = metadata.distribution("sgl-kernel-npu")
     root = Path(dist.locate_file("sgl_kernel_npu")).resolve()
-    info = check_manifest(root)
+    info = check_manifest(root, arch)
     if devices:
         # Let the package register its bundled CANN vendors before the first NPU call.
         loaded = importlib.import_module("sgl_kernel_npu")
-        if Path(loaded.__file__).resolve().parent != root:
-            raise RuntimeError(f"Unexpected kernel import: {loaded.__file__}")
+        active = Path(loaded.__file__).resolve().parent
+        if active != root:
+            # A3 may overlay Python/Triton sources in a temporary user site.
+            native = ("_build_manifest.json", "lib/libsgl_kernel_npu.so", "_cann")
+            if arch != "2201" or not all((active / path).samefile(root / path) for path in native):
+                raise RuntimeError(f"Unexpected kernel import: {loaded.__file__}")
     else:
         # Python module initialization probes the device. Check the shared object separately.
         import torch
@@ -135,7 +143,8 @@ def main():
     parser.add_argument("--model", type=Path, default=Path("/model"))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--devices", action="store_true", help="also load modules requiring live NPU hardware")
-    parser.add_argument("--kernel", action="store_true", help="verify the 3510 wheel and load its native library")
+    parser.add_argument("--kernel", action="store_true", help="verify the operator wheel and load its native library")
+    parser.add_argument("--kernel-arch", choices=("3510", "2201"), default="3510")
     args = parser.parse_args()
     report = {
         "backend": args.backend,
@@ -143,8 +152,11 @@ def main():
         "cann": str(Path("/usr/local/Ascend/cann").resolve()),
     }
     if args.kernel:
-        report["kernel"] = check_kernel(args.devices)
+        report["kernel"] = check_kernel(args.devices, args.kernel_arch)
     report["imports"] = check_imports(args.backend, args.devices)
+    if args.devices and args.kernel and args.kernel_arch == "2201":
+        if not all("910" in name for name in report["imports"]["devices"]):
+            raise RuntimeError("Expected Ascend 910 devices for the A3 operators")
     report["checkpoint"] = check_checkpoint(args.model)
     from fsdp_turbo.models.utils import get_model_by_name
     from transformers import AutoConfig, AutoTokenizer

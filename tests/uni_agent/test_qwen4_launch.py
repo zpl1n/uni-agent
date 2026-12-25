@@ -49,6 +49,7 @@ def test_switchable_smoke_layout(monkeypatch, capsys, mode, tp, decoders):
     assert f"disaggregation.decode_replicas={decoders}" in preview
     assert "qwen4_pd_switch_interval=1" in preview
     assert "enforce_eager=True" in preview
+    assert "actor_rollout_ref.rollout.max_num_seqs=8" in preview
     monkeypatch.setattr(sys, "argv", [*args, "--steps", "1"])
     with pytest.raises(SystemExit):
         launch.main()

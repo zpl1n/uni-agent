@@ -134,6 +134,9 @@ def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None):
             args += [
                 f"++{rollout}.custom.qwen4_pd_switch_interval=1",
                 f"{rollout}.enforce_eager=True",
+                # With radix caching disabled, SGLang sizes recurrent state from
+                # max_num_seqs. Match the eight concurrent smoke runner sessions.
+                f"{rollout}.max_num_seqs=8",
             ]
         for key in [*PD_ENV, "MC_TENT_CONF", "SGLANG_HOST_IP"]:
             args.append(f"++ray_kwargs.ray_init.runtime_env.env_vars.{key}=${{oc.env:{key}}}")

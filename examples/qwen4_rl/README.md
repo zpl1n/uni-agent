@@ -73,7 +73,7 @@ python3 examples/qwen4_rl/launch.py --dry-run --pd --smoke-dir "$SMOKE_DIR" --pd
 
 两个实例都确认了 v0 到 v3 的权重。每步的训练与评估均记录了 40 层、top-8 的 R3 输入，最大轨迹滞后为 0。容器退出码为 0，退出期间的设备查询超时触发了重复调度。用同一版 `verify()` 复核完整训练日志，未发现异常。守护程序现会在设备查询返回后复查容器进程的退出状态。四实例 `pd-train-rebalance` 尚未完成实卡验证。
 
-### A3 独立推理
+### A3 独立推理与动态 PD 训练
 
 A3 的八张物理卡各含两个芯片。启动器读取整机的健康状态、物理 ID 和进程表，连续三次确认全部空闲后只向容器映射一组八个芯片。用 `--first-device 0` 或 `--first-device 8` 指定该组的起始物理 ID。容器内两种配置都使用逻辑 ID 0–7。若驱动提示命名空间冲突，进程表为空也无法确认该组已释放。保持原有设备共享配置，等待设备释放或选择已获授权的空闲组。
 
@@ -95,6 +95,23 @@ python3 examples/qwen4_rl/container/a3.py pd-rebalance \
 A3 的 CGDR 算子要求 BF16 循环状态。启动器对本轮的所有实例设置 `SGLANG_MAMBA_SSM_DTYPE=bfloat16`。SGLang 在 2201 架构上用 FP32 复现压缩 KV 的 E4M3FN 缩放因子舍入。若缺少 GBSA 调度接口，`SGLANG_NPU_QSA_EAGER_FIA=1` 使用逐请求掩码注意力。该路径需要同步可见长度，限 eager 执行。以上配置用于同精度、同硬件的正确性对照，跨设备的精度和性能需另行评估。Mooncake 通过 `device_sdma` 请求本机传输，实际使用的传输后端以服务日志为准。
 
 单机三实例实测使用 45 token 输入，每个布局的两组 P/D 配对分别生成 1 和 16 个 token。第三个 TP2 实例 D → P 用时 15.06 s，P → D 用时 3.30 s。三个服务的进程 ID 保持不变。12 次输出的首 token、生成 ID 和专家路由均与同配置的 TP2 参考服务一致，最大 logprob 绝对差为 0。六个 TP 进程均记录了 MemFabric 以 `device_sdma` 初始化成功。以上数据只覆盖一次无在途请求的往返切换。
+
+两实例 TP4 实测完成 P/D 互换和恢复，分别用时 14.50 s 和 2.39 s。两次切换前后共 6 次对照，生成 ID、首 token 和专家路由与 TP4 参考服务一致，最大 logprob 绝对差为 0。以上切换耗时均在请求排空后测得。
+
+#### A3 三步同步训练
+
+训练需要工作区下的 `uni-agent`、`verl-qwen4`、`sglang` 和 `FSDPTurbo` 四个完整源码目录，分别只读挂载。按 `sources.lock.json` 检查 verl 和 SGLang 的 Git 版本。训练镜像还需具备 Ray、Hydra、TransferQueue 和 FSDP-Turbo 的 Python 依赖。可以通过同一个 `--wheels` 目录离线提供。启动前会按 2201 清单检查原生算子、厂商库和 Python 入口。
+
+```bash
+python3 examples/qwen4_rl/container/a3.py pd-train-rebalance \
+  --workspace "$WORKSPACE" --model "$MODEL" --image "$IMAGE" \
+  --first-device 8 --wheels "$WHEELS" --steps 3 --window-minutes 65 \
+  --kernel-source "$WORKSPACE/sgl-kernel-npu" --run
+```
+
+`pd-train-rebalance` 使用四个 TP2 实例，三步依次运行 1P3D、2P2D 和 1P3D。要在两个 TP4 实例之间互换角色，将阶段改为 `pd-train-swap`。两个阶段均在权重更新边界切换。动态 PD 冒烟训练将 `max_num_seqs` 限制为 8，与任务并发上限一致，避免关闭 Radix 缓存时按默认并发预留过多循环状态。每步仍有 16 个问题，每题采样 2 次。
+
+检查运行目录里的 `verification.json`。三步需完成 96 条输出，每步覆盖全部合法 P/D 配对，所有实例都确认 v0 到 v3，R3 训练与评估记录齐全，轨迹滞后为 0。缺少关键日志时即使容器正常退出，启动器也会返回失败。若守护程序主动让出资源，则只写入 `yielded`。
 
 ## 源码准备
 

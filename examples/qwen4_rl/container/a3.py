@@ -1,4 +1,4 @@
-"""Run standalone Qwen4 PD checks on either eight-chip group of an idle A3 host."""
+"""Run Qwen4 PD checks and synchronous RL on either eight-chip group of an idle A3 host."""
 
 import argparse
 import importlib.util
@@ -16,12 +16,17 @@ from pathlib import Path
 
 if __package__:
     from . import watch
+    from .verify import verify
 else:
     import watch
+    from verify import verify
 
 VISIBLE = ",".join(map(str, range(8)))
 EXAMPLE = Path("/ua/uni-agent/examples/qwen4_rl")
-STAGES = ("check", "pd-swap", "pd-rebalance")
+TRAIN_STAGES = ("pd-train-swap", "pd-train-rebalance")
+SERVICE_STAGES = ("check", "pd-swap", "pd-rebalance")
+STAGES = (*SERVICE_STAGES, *TRAIN_STAGES)
+TRAIN_REPOS = ("uni-agent", "sglang", "verl-qwen4", "FSDPTurbo")
 
 
 def device_options(first):
@@ -54,16 +59,25 @@ def docker_command(args, result):
         "-e", "SGLANG_NPU_QSA_EAGER_FIA=1",
         "-v", "/usr/local/Ascend/driver:/usr/local/Ascend/driver:ro",
         "-v", "/etc/ascend_install.info:/etc/ascend_install.info:ro",
-        "-v", f"{args.workspace}/uni-agent/examples/qwen4_rl:{EXAMPLE}:ro",
-        "-v", f"{args.workspace}/sglang/python:/ua/sglang/python:ro",
         "-v", f"{args.model}:/model:ro", "-v", f"{result}:/results",
         *device_options(args.first_device),
     ]
+    if args.stage in TRAIN_STAGES:
+        for repo in TRAIN_REPOS:
+            cmd.extend(("-v", f"{args.workspace / repo}:/ua/{repo}:ro"))
+    else:
+        cmd.extend((
+            "-v", f"{args.workspace}/uni-agent/examples/qwen4_rl:{EXAMPLE}:ro",
+            "-v", f"{args.workspace}/sglang/python:/ua/sglang/python:ro",
+        ))
     if args.wheels:
         cmd.extend(("-v", f"{args.wheels}:/wheels:ro"))
     if args.kernel_source:
         cmd.extend(("-v", f"{args.kernel_source}/python/sgl_kernel_npu:/kernel:ro"))
-    return [*cmd, args.image, "python3", "-u", str(EXAMPLE / "container/a3.py"), "--inside", args.stage]
+    cmd.extend((args.image, "python3", "-u", str(EXAMPLE / "container/a3.py"), "--inside", args.stage))
+    if args.stage in TRAIN_STAGES:
+        cmd.append(str(args.steps))
+    return cmd
 
 
 def prepare_kernel(source, native, target):
@@ -100,12 +114,50 @@ def enable_kernel_source():
     )
 
 
-def inside(stage):
+def configure_memfabric():
+    # Mooncake dlopens the MemFabric library by soname in each TP process.
+    mf = importlib.util.find_spec("memfabric_hybrid")
+    if mf is None or not mf.origin:
+        raise RuntimeError("memfabric_hybrid is required for A3 PD")
+    lib = Path(mf.origin).parent / "lib"
+    if not (lib / "libmf_smem.so").is_file():
+        raise RuntimeError("memfabric_hybrid has no libmf_smem.so")
+    os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [str(lib), os.getenv("LD_LIBRARY_PATH")]))
+
+
+def train(stage, steps):
+    if __package__:
+        from .job import main as run_job
+    else:
+        from job import main as run_job
+
+    paths = ("/ua/uni-agent", "/ua/verl-qwen4", "/ua/sglang/python", "/ua/FSDPTurbo", os.getenv("PYTHONPATH"))
+    os.environ.update(
+        PYTHONPATH=os.pathsep.join(filter(None, paths)),
+        RAY_USAGE_STATS_ENABLED="0",
+        RAY_DEDUP_LOGS="0",
+        VERL_USE_EXTERNAL_PLUGINS="none",
+        VERL_LOGGING_LEVEL="INFO",
+        MAX_JOBS="2",
+        MF_PROTOCOL="device_sdma",
+        SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT="on",
+        ROLLOUT_GPU_MEM_UTIL="0.93" if stage == "pd-train-rebalance" else "0.72",
+    )
+    run_job(stage, steps, kernel_arch="2201")
+
+
+def inside(stage, steps=None):
     # Install only operator-selected, offline wheels in the disposable container.
     wheels = sorted(Path("/wheels").glob("*.whl"))
     if wheels:
         subprocess.run([sys.executable, "-m", "pip", "install", "--no-index", "--no-deps", *wheels], check=True)
     enable_kernel_source()
+    if stage != "check":
+        configure_memfabric()
+    if stage in TRAIN_STAGES:
+        # The shared job checks devices, source revisions, kernels and checkpoint headers.
+        return train(stage, steps)
+
     import torch
     import torch_npu  # noqa: F401
 
@@ -135,14 +187,6 @@ def inside(stage):
     prompt.write_text(json.dumps(ids))
     if stage == "check":
         return
-    # Mooncake dlopens the MemFabric library by soname in each TP process.
-    mf = importlib.util.find_spec("memfabric_hybrid")
-    if mf is None or not mf.origin:
-        raise RuntimeError("memfabric_hybrid is required for A3 PD")
-    lib = Path(mf.origin).parent / "lib"
-    if not (lib / "libmf_smem.so").is_file():
-        raise RuntimeError("memfabric_hybrid has no libmf_smem.so")
-    os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [str(lib), os.getenv("LD_LIBRARY_PATH")]))
     host = socket.gethostbyname(socket.gethostname())
     os.execv(sys.executable, [
         sys.executable, "-u", str(EXAMPLE / "pd_service.py"), "--run",
@@ -153,6 +197,22 @@ def inside(stage):
         # TP2 weights occupy about 53 GiB per chip. Leave space for KV on 64 GiB A3.
         *(["--mem-fraction-static", "0.93"] if stage == "pd-rebalance" else []),
     ])
+
+
+def finish(result, stage, steps, status, yielded):
+    if yielded:
+        (result / "yielded").write_text(f"{status}\n")
+        return 75
+    if stage in TRAIN_STAGES:
+        report = verify(result / "console.log", stage, steps)
+        if status:
+            report["issues"].append(f"Container exited with code {status}")
+        (result / "verification.json").write_text(json.dumps(report, indent=2))
+        if report["issues"]:
+            print("\n".join(report["issues"]), file=sys.stderr)
+            status = status or 1
+    (result / "exit-code").write_text(f"{status}\n")
+    return status
 
 
 def main():
@@ -166,6 +226,7 @@ def main():
     parser.add_argument("--wheels", type=Path)
     parser.add_argument("--kernel-source", type=Path, help="optional pinned sgl-kernel-npu checkout")
     parser.add_argument("--first-device", type=int, choices=(0, 8), default=0)
+    parser.add_argument("--steps", type=int, help="training only, default 3 for a round trip")
     parser.add_argument("--window-minutes", type=int, default=60)
     parser.add_argument("--run", action="store_true")
     args = parser.parse_args()
@@ -181,6 +242,16 @@ def main():
     for path in (args.workspace / "sglang/python/sglang/launch_server.py", args.model / "model.safetensors.index.json"):
         if not path.is_file():
             parser.error(f"Missing {path}")
+    if args.stage in TRAIN_STAGES:
+        if args.steps is None:
+            args.steps = 3
+        if args.steps < 2:
+            parser.error("Switching requires at least two training steps")
+        for repo in TRAIN_REPOS:
+            if not (args.workspace / repo).is_dir():
+                parser.error(f"Missing training checkout {repo}")
+    elif args.steps is not None:
+        parser.error("--steps is only valid for training")
     parent = args.workspace / "artifacts"
     if not args.run:
         print(json.dumps(docker_command(args, parent / f"{args.stage}-preview"), indent=2))
@@ -197,12 +268,13 @@ def main():
         (result / "command.json").write_text(json.dumps(cmd, indent=2))
         with (result / "console.log").open("x") as log:
             status, yielded = watch.run_guarded(cmd, log, deadline, read=read)
-        (result / ("yielded" if yielded else "exit-code")).write_text(f"{status}\n")
-        raise SystemExit(75 if yielded else status)
+        raise SystemExit(finish(result, args.stage, args.steps, status, yielded))
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--inside" and sys.argv[2] in STAGES:
+    if len(sys.argv) == 4 and sys.argv[1] == "--inside" and sys.argv[2] in TRAIN_STAGES:
+        inside(sys.argv[2], int(sys.argv[3]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--inside" and sys.argv[2] in SERVICE_STAGES:
         inside(sys.argv[2])
     else:
         main()

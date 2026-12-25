@@ -32,7 +32,7 @@ def run_preflight(backend, options):
             time.sleep(10)
 
 
-def main(stage, steps=2):
+def main(stage, steps=2, *, kernel_arch="3510"):
     if steps < 1:
         raise ValueError("Expected a positive number of training steps")
     training = {"pd-train", "pd-train-swap", "pd-train-rebalance"}
@@ -53,13 +53,16 @@ def main(stage, steps=2):
     run(EXAMPLE / "launch.py", "--check-sources", "--backend", backend, *(["--no-status"] if live else []))
     options = ["--devices"] if live else []
     if stage == "check-kernel" or (live and backend == "sglang"):
-        options.append("--kernel")
+        options.extend(("--kernel", "--kernel-arch", kernel_arch))
     run_preflight(backend, options)
     if stage == "check-kernel":
         return
     if stage.startswith("pd-") or stage == "check-sglang":
-        sys.path.insert(0, str(EXAMPLE))
-        from pd_service import tent_config
+        if __package__:
+            from ..pd_service import tent_config
+        else:
+            sys.path.insert(0, str(EXAMPLE))
+            from pd_service import tent_config
 
         # The CPU-only network namespace has no routable interface. Use TEST-NET-1 for the preview.
         host = socket.gethostbyname(socket.gethostname()) if live else "192.0.2.10"

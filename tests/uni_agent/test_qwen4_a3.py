@@ -104,3 +104,70 @@ def test_kernel_source_overlay_leaves_native_install_intact(tmp_path, arch, sele
         assert (target / "lib").resolve() == native / "lib"
         assert (target / "operators/norm/qsa_rmsnorm_mrope.py").is_file()
         assert not (native / "operators").exists()
+
+
+@pytest.mark.parametrize("stage,fraction", [("pd-train-rebalance", "0.93"), ("pd-train-swap", "0.72")])
+def test_training_uses_read_only_sources_and_shared_entrypoint(tmp_path, monkeypatch, stage, fraction):
+    from examples.qwen4_rl.container import job
+
+    monkeypatch.setattr(a3, "device_options", lambda first: [])
+    args = SimpleNamespace(first_device=8, workspace=tmp_path, model=tmp_path / "model", wheels=tmp_path / "wheels",
+                           kernel_source=None, image="test-image", stage=stage, steps=3)
+    cmd = a3.docker_command(args, tmp_path / "test-job")
+    for repo in ("uni-agent", "sglang", "verl-qwen4", "FSDPTurbo"):
+        assert f"{tmp_path / repo}:/ua/{repo}:ro" in cmd
+    assert f"{args.wheels}:/wheels:ro" in cmd
+    assert cmd[-3:] == ["--inside", stage, "3"]
+    assert "--privileged" not in cmd
+    calls = []
+    monkeypatch.setattr(a3.os, "environ", {})
+    monkeypatch.setattr(job, "run", lambda *args: calls.append(args))
+    monkeypatch.setattr(job, "OUT", tmp_path)
+    monkeypatch.setattr(job.socket, "gethostbyname", lambda _: "192.0.2.1")
+    a3.train(stage, 3)
+    assert a3.os.environ["MF_PROTOCOL"] == "device_sdma"
+    assert a3.os.environ["ROLLOUT_GPU_MEM_UTIL"] == fraction
+    assert a3.os.environ["RAY_DEDUP_LOGS"] == "0"
+    assert calls[1][-3:] == ("--kernel", "--kernel-arch", "2201")
+    assert calls[-2][-1] == 48
+    assert calls[-1][-3:] == ("--pd", "--pd-switch", stage.removeprefix("pd-train-"))
+    assert calls[-1][calls[-1].index("--steps") + 1] == "3"
+
+
+def test_operator_architectures_have_distinct_vendor_sets(tmp_path):
+    from examples.qwen4_rl.container import preflight
+
+    vendors = ["sgl_ops_transformer", "sgl_ops_transformer_experimental", "sgl_ops_transformer_dsv4"]
+    manifest = {
+        "arch_version": "2201",
+        "selection_kind": "all",
+        "third_party": [{"name": name, "vendor_directory": name} for name in vendors],
+        "operators": ["op"],
+    }
+    path = tmp_path / "_build_manifest.json"
+    path.write_text(json.dumps(manifest))
+    for name in vendors:
+        lib = tmp_path / "_cann/vendors" / name / "op_api/lib/libcust_opapi.so"
+        lib.parent.mkdir(parents=True)
+        lib.touch()
+    assert preflight.check_manifest(tmp_path, "2201")["arch"] == "2201"
+    with pytest.raises(RuntimeError, match="Incomplete"):
+        preflight.check_manifest(tmp_path)
+    manifest["third_party"].pop()
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(RuntimeError, match="Incomplete"):
+        preflight.check_manifest(tmp_path, "2201")
+
+
+def test_training_requires_evidence_even_on_success(tmp_path):
+    (tmp_path / "console.log").touch()
+    assert a3.finish(tmp_path, "pd-train-rebalance", 3, 0, False) == 1
+    assert json.loads((tmp_path / "verification.json").read_text())["issues"]
+    assert (tmp_path / "exit-code").read_text().strip() == "1"
+
+
+def test_training_yields_without_claiming_a_result(tmp_path):
+    assert a3.finish(tmp_path, "pd-train-swap", 3, 137, True) == 75
+    assert (tmp_path / "yielded").read_text().strip() == "137"
+    assert not (tmp_path / "exit-code").exists()
+    assert not (tmp_path / "verification.json").exists()
