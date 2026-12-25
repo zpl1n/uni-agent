@@ -6,6 +6,7 @@ import ipaddress
 import json
 import math
 import os
+import secrets
 import signal
 import socket
 import subprocess
@@ -243,7 +244,12 @@ def running(services, roles, directory, timeout):
 def switch_request(service, target, prepare, timeout):
     body = json.dumps({"new_role": target, "prepare_only": prepare}).encode()
     req = urllib.request.Request(
-        service["url"] + "/pd_role_switch", data=body, headers={"Content-Type": "application/json"}
+        service["url"] + "/pd_role_switch",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {service['env']['SGLANG_ADMIN_API_KEY']}",
+        },
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
@@ -368,6 +374,11 @@ def run(args):
     if args.reference_only:
         return
     (directory / "tent.json").write_text(json.dumps(tent_config(args.rpc_host), indent=2), encoding="utf-8")
+    if args.switch_mode:
+        # Generate per-worker credentials only after saving the public plan.
+        # SGLang reads this environment variable without a secret in argv.
+        for slot in slots(args)[1:]:
+            services[slot]["env"]["SGLANG_ADMIN_API_KEY"] = secrets.token_urlsafe(32)
     with running(services, slots(args)[1:], directory, args.startup_timeout) as children:
         verify_topology(args, children, services, directory, ids, text, references, 0, 0)
         if args.switch_mode:

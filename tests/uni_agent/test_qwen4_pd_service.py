@@ -237,7 +237,18 @@ def test_reference_only_requires_no_mooncake_address(tmp_path, monkeypatch, supe
 @pytest.mark.parametrize("mode", ["swap", "rebalance"])
 def test_switches_round_trip_without_restarting_children(monkeypatch, supervisor, tmp_path, mode):
     pairs, calls = [], []
+    keys = {}
     original = supervisor.opener.open.side_effect
+    spawn = pd.subprocess.Popen.side_effect
+
+    def launch(cmd, **kwargs):
+        if "--enable-pd-role-switch" in cmd:
+            key = kwargs["env"]["SGLANG_ADMIN_API_KEY"]
+            assert key and key not in cmd and key not in keys.values()
+            keys[cmd[cmd.index("--served-model-name") + 1]] = key
+        return spawn(cmd, **kwargs)
+
+    pd.subprocess.Popen.side_effect = launch
 
     def respond(req, timeout):
         if isinstance(req, str):
@@ -245,6 +256,7 @@ def test_switches_round_trip_without_restarting_children(monkeypatch, supervisor
         url, path = req.full_url.rsplit("/", 1)
         assert path == "pd_role_switch"
         old, name = supervisor.names[url]
+        assert req.get_header("Authorization") == f"Bearer {keys[name]}"
         body = json.loads(req.data)
         target = body["new_role"]
         calls.append((body["prepare_only"], old, target))
@@ -264,6 +276,8 @@ def test_switches_round_trip_without_restarting_children(monkeypatch, supervisor
     monkeypatch.setattr(pd.probe_pd, "probe", probe)
     supervisor.opener.open.side_effect = respond
     pd.main([*supervisor.argv, "--tokens", "1", "--switch-mode", mode])
+    for path in tmp_path.rglob("*.json*"):
+        assert not any(key in path.read_text() for key in keys.values())
     primary = (1, 2, 8998)
     if mode == "swap":
         assert pairs == [primary, (2, 1, 8999), primary]
