@@ -198,6 +198,13 @@ def test_step_verification_rejects_stale_weights_and_missing_decode(tmp_path, co
                     )
             log.write_text("\n".join(dynamic))
             assert not verify(log, stage)["issues"]
+            assert verify(log, stage, weight_ipc="host")["issues"]
+            host = "\n".join(dynamic).replace("event=ipc ", "event=ipc transport=host ")
+            log.write_text(host)
+            assert not verify(log, stage, weight_ipc="host")["issues"]
+            assert verify(log, stage)["issues"]
+            log.write_text(host.replace(" transport=host", "", 1))
+            assert verify(log, stage, weight_ipc="host")["issues"]
             log.write_text("\n".join(dynamic[:-1]))
             assert verify(log, stage)["issues"]
             log.write_text("\n".join(dynamic).replace("prefill_slot=1", "prefill_slot=0")

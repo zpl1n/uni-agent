@@ -59,6 +59,7 @@ def test_switchable_smoke_layout(monkeypatch, capsys, mode, tp, decoders):
 def test_resident_kv_bounds_smoke_sync_memory(monkeypatch, capsys, mode):
     monkeypatch.setattr(sys, "argv", ["launch.py", "--pd", "--smoke-dir", "demo", "--pd-switch", mode])
     monkeypatch.delenv("SGLANG_NPU_KEEP_KV_RESIDENT", raising=False)
+    monkeypatch.delenv("UA_QWEN4_WEIGHT_IPC", raising=False)
     launch.main()
     preview = capsys.readouterr().out
     assert "max_total_tokens=" not in preview and "update_weights_bucket_megabytes=" not in preview
@@ -69,6 +70,12 @@ def test_resident_kv_bounds_smoke_sync_memory(monkeypatch, capsys, mode):
     assert "engine_kwargs.sglang.max_total_tokens=4096" in preview
     assert ("checkpoint_engine.update_weights_bucket_megabytes=256" in preview) == (mode == "rebalance")
     assert ("custom.qwen4_flattened_ipc=True" in preview) == (mode == "rebalance")
+    assert "qwen4_host_ipc" not in preview
+    monkeypatch.setenv("UA_QWEN4_WEIGHT_IPC", "host")
+    launch.main()
+    preview = capsys.readouterr().out
+    assert "custom.qwen4_host_ipc=True" in preview and "qwen4_flattened_ipc" not in preview
+    assert ("checkpoint_engine.update_weights_bucket_megabytes=256" in preview) == (mode == "rebalance")
 
 
 def test_smoke_steps_override_and_validation(monkeypatch, capsys):

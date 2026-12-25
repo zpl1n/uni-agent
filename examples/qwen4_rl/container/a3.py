@@ -63,6 +63,7 @@ def docker_command(args, result):
         *device_options(args.first_device),
     ]
     if args.stage in TRAIN_STAGES:
+        cmd.extend(("-e", f"UA_QWEN4_WEIGHT_IPC={args.weight_ipc}"))
         for repo in TRAIN_REPOS:
             cmd.extend(("-v", f"{args.workspace / repo}:/ua/{repo}:ro"))
     else:
@@ -200,12 +201,12 @@ def inside(stage, steps=None):
     ])
 
 
-def finish(result, stage, steps, status, yielded):
+def finish(result, stage, steps, status, yielded, *, weight_ipc="device"):
     if yielded:
         (result / "yielded").write_text(f"{status}\n")
         return 75
     if stage in TRAIN_STAGES:
-        report = verify(result / "console.log", stage, steps)
+        report = verify(result / "console.log", stage, steps, weight_ipc=weight_ipc)
         if status:
             report["issues"].append(f"Container exited with code {status}")
         (result / "verification.json").write_text(json.dumps(report, indent=2))
@@ -228,6 +229,8 @@ def main():
     parser.add_argument("--kernel-source", type=Path, help="optional pinned sgl-kernel-npu checkout")
     parser.add_argument("--first-device", type=int, choices=(0, 8), default=0)
     parser.add_argument("--steps", type=int, help="training only, default 3 for a round trip")
+    parser.add_argument("--weight-ipc", choices=("device", "host"), default="device",
+                        help="training only, transfer weights over native NPU IPC or local CPU shared memory")
     parser.add_argument("--window-minutes", type=int, default=60)
     parser.add_argument("--run", action="store_true")
     args = parser.parse_args()
@@ -251,8 +254,8 @@ def main():
         for repo in TRAIN_REPOS:
             if not (args.workspace / repo).is_dir():
                 parser.error(f"Missing training checkout {repo}")
-    elif args.steps is not None:
-        parser.error("--steps is only valid for training")
+    elif args.steps is not None or args.weight_ipc != "device":
+        parser.error("--steps and host weight IPC are only valid for training")
     parent = args.workspace / "artifacts"
     if not args.run:
         print(json.dumps(docker_command(args, parent / f"{args.stage}-preview"), indent=2))
@@ -269,7 +272,7 @@ def main():
         (result / "command.json").write_text(json.dumps(cmd, indent=2))
         with (result / "console.log").open("x") as log:
             status, yielded = watch.run_guarded(cmd, log, deadline, read=read)
-        raise SystemExit(finish(result, args.stage, args.steps, status, yielded))
+        raise SystemExit(finish(result, args.stage, args.steps, status, yielded, weight_ipc=args.weight_ipc))
 
 
 if __name__ == "__main__":

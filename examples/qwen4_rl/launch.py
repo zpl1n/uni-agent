@@ -144,6 +144,9 @@ def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None):
                 args.append(f"++{rollout}.engine_kwargs.sglang.max_total_tokens=4096")
                 if pd_switch == "rebalance":
                     args.append(f"{rollout}.checkpoint_engine.update_weights_bucket_megabytes=256")
+                if os.getenv("UA_QWEN4_WEIGHT_IPC") == "host":
+                    args.append(f"++{rollout}.custom.qwen4_host_ipc=True")
+                elif pd_switch == "rebalance":
                     args.append(f"++{rollout}.custom.qwen4_flattened_ipc=True")
         for key in [*PD_ENV, "MC_TENT_CONF", "SGLANG_HOST_IP"]:
             args.append(f"++ray_kwargs.ray_init.runtime_env.env_vars.{key}=${{oc.env:{key}}}")

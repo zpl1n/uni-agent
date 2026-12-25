@@ -112,12 +112,15 @@ def test_training_uses_read_only_sources_and_shared_entrypoint(tmp_path, monkeyp
 
     monkeypatch.setattr(a3, "device_options", lambda first: [])
     args = SimpleNamespace(first_device=8, workspace=tmp_path, model=tmp_path / "model", wheels=tmp_path / "wheels",
-                           kernel_source=None, image="test-image", stage=stage, steps=3)
+                           kernel_source=None, image="test-image", stage=stage, steps=3, weight_ipc="device")
     cmd = a3.docker_command(args, tmp_path / "test-job")
     for repo in ("uni-agent", "sglang", "verl-qwen4", "FSDPTurbo"):
         assert f"{tmp_path / repo}:/ua/{repo}:ro" in cmd
     assert f"{args.wheels}:/wheels:ro" in cmd
     assert cmd[-3:] == ["--inside", stage, "3"]
+    assert "UA_QWEN4_WEIGHT_IPC=device" in cmd
+    args.weight_ipc = "host"
+    assert "UA_QWEN4_WEIGHT_IPC=host" in a3.docker_command(args, tmp_path / "host-job")
     assert "--privileged" not in cmd
     calls = []
     monkeypatch.setattr(a3.os, "environ", {})

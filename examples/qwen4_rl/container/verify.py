@@ -29,7 +29,7 @@ def _metrics(line):
     return fields
 
 
-def verify(log, stage, expected_steps=2):
+def verify(log, stage, expected_steps=2, *, weight_ipc="device"):
     """Require evidence of rollout routing and weight publication. Never infer success from exit status alone."""
     if expected_steps < 1:
         raise ValueError("expected_steps must be positive")
@@ -39,6 +39,7 @@ def verify(log, stage, expected_steps=2):
     phases = Counter()
     pairs = Counter()
     slots = set()
+    transports = set()
     batches = []
     issues = []
     with log.open(encoding="utf-8", errors="replace") as source:
@@ -70,6 +71,7 @@ def verify(log, stage, expected_steps=2):
                             phases[detail["phase"]] += 1
                     elif int(detail["buckets"]) > 0 and int(detail["leader_bytes"]) > 0:
                         published.add((detail["role"], int(detail["replica"]), int(detail["version"])))
+                        transports.add(detail.get("transport", "device"))
                         if stage.startswith("pd-train-"):
                             slots.add((int(detail["slot"]), int(detail["version"])))
                 except (KeyError, ValueError):
@@ -107,6 +109,8 @@ def verify(log, stage, expected_steps=2):
             issues.append(f"Expected {expected_steps} R3 {phase} input traces, saw {phases[phase]}")
     replicas = {"sglang": [("combined", 0), ("combined", 1)], "pd-train": [("prefill", 0), ("decode", 0)]}
     if stage in {"pd-train-swap", "pd-train-rebalance"}:
+        if transports != {weight_ipc}:
+            issues.append(f"Expected weight IPC {weight_ipc}, saw {sorted(transports)}")
         size = 2 if stage == "pd-train-swap" else 4
         expected_slots = {(slot, version) for slot in range(size) for version in range(expected_steps + 1)}
         if slots != expected_slots:
@@ -134,6 +138,7 @@ def verify(log, stage, expected_steps=2):
         "r3_input_phases": dict(phases),
         "ipc": sorted(published),
         "ipc_slots": sorted(slots),
+        "weight_ipc": sorted(transports),
         "pd_pairs": sorted((*key, count) for key, count in pairs.items()),
         "issues": issues,
     }
