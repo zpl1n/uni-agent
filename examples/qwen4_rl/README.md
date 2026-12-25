@@ -111,7 +111,7 @@ python3 examples/qwen4_rl/container/a3.py pd-train-rebalance \
 
 `pd-train-rebalance` 使用四个 TP2 实例，三步依次运行 1P3D、2P2D 和 1P3D。要在两个 TP4 实例之间互换角色，将阶段改为 `pd-train-swap`。两个阶段均在权重更新边界切换。动态 PD 冒烟训练将 `max_num_seqs` 限制为 8，与任务并发上限一致，避免关闭 Radix 缓存时按默认并发预留过多循环状态。每步仍有 16 个问题，每题采样 2 次。
 
-A3 训练会启用 `SGLANG_NPU_KEEP_KV_RESIDENT=1`。在使用 MemFabric SDMA 的环境中，注销后立即解除 KV 的物理映射可能触发 `aclrtUnmapMem` 失败。该配置从分配时就将 KV 与可卸载的权重分开。训练期间 KV 缓冲区仍占显存，调度器照常清空缓存并注销和重新注册通信缓冲区，权重继续按阶段卸载和恢复。该选项不会跨步骤复用已生成的 KV。
+A3 训练会启用 `SGLANG_NPU_KEEP_KV_RESIDENT=1`。在使用 MemFabric SDMA 的环境中，注销后立即解除 KV 的物理映射可能触发 `aclrtUnmapMem` 失败。该配置从分配时就将 KV 与可卸载的权重分开。训练期间 KV 缓冲区仍占显存，调度器照常清空缓存并注销和重新注册通信缓冲区，权重继续按阶段卸载和恢复。该选项不会跨步骤复用已生成的 KV。保留 KV 时，动态 PD 冒烟训练将每个实例的 token 容量上限设为 4096，覆盖 8 个并发会话各 320 个 token 及分页开销。TP2 另外将权重同步分桶目标调为 256 MiB，为 FSDP 的完整张量收集预留显存。单个不可拆分的大张量仍可能超过分桶目标。
 
 检查运行目录里的 `verification.json`。三步需完成 96 条输出，每步覆盖全部合法 P/D 配对，所有实例都确认 v0 到 v3，R3 训练与评估记录齐全，轨迹滞后为 0。缺少关键日志时即使容器正常退出，启动器也会返回失败。若守护程序主动让出资源，则只写入 `yielded`。
 

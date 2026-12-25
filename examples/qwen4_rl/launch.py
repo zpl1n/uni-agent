@@ -138,6 +138,12 @@ def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None):
                 # max_num_seqs. Match the eight concurrent smoke runner sessions.
                 f"{rollout}.max_num_seqs=8",
             ]
+            if os.getenv("SGLANG_NPU_KEEP_KV_RESIDENT") == "1":
+                # Eight concurrent smoke requests use at most 8 * (256 + 64)
+                # tokens. Leave page padding and room for FSDP all-gathers.
+                args.append(f"++{rollout}.engine_kwargs.sglang.max_total_tokens=4096")
+                if pd_switch == "rebalance":
+                    args.append(f"{rollout}.checkpoint_engine.update_weights_bucket_megabytes=256")
         for key in [*PD_ENV, "MC_TENT_CONF", "SGLANG_HOST_IP"]:
             args.append(f"++ray_kwargs.ray_init.runtime_env.env_vars.{key}=${{oc.env:{key}}}")
     return args
