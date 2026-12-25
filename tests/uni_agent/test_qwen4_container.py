@@ -178,6 +178,32 @@ def test_step_verification_rejects_stale_weights_and_missing_decode(tmp_path, co
     assert result["zero_gradient_steps"] == [count]
     assert result["steps"][count]["critic/rewards/mean"] == 0.5
     assert len(result["ipc"]) == 2 * (count + 1)
+    if count == 2:
+        for stage, size in (("pd-train-swap", 2), ("pd-train-rebalance", 4)):
+            dynamic = [line for line in evidence if "event=ipc" not in line]
+            for slot in range(size):
+                role = "prefill" if slot == 0 else "decode"
+                for version in range(3):
+                    dynamic.append(
+                        f"UA_QWEN4_TRACE event=ipc role={role} replica=0 version={version} buckets=1 "
+                        f"leader_bytes=200 slot={slot}"
+                    )
+            for step in range(count):
+                ps = [0] if not step else ([1] if size == 2 else [0, 3])
+                ds = [i for i in range(size) if i not in ps]
+                for i in range(32):
+                    dynamic.append(
+                        f"UA_QWEN4_TRACE event=pd_pair step={step} prefill_slot={ps[(i // len(ds)) % len(ps)]} "
+                        f"decode_slot={ds[i % len(ds)]}"
+                    )
+            log.write_text("\n".join(dynamic))
+            assert not verify(log, stage)["issues"]
+            log.write_text("\n".join(dynamic[:-1]))
+            assert verify(log, stage)["issues"]
+            log.write_text("\n".join(dynamic).replace("prefill_slot=1", "prefill_slot=0")
+                           .replace("prefill_slot=3", "prefill_slot=0"))
+            assert verify(log, stage)["issues"]
+        log.write_text("\n".join(evidence))
     if count == 50:
         assert verify(log, "pd-train")["issues"]
         log.write_text(

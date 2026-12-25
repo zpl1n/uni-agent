@@ -74,7 +74,7 @@ def check_sources(workspace, *, report_status=True, backend="sglang"):
         raise ValueError("\n".join(errors))
 
 
-def overrides(backend, task, pd=False, *, smoke=False):
+def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None):
     rollout = "actor_rollout_ref.rollout"
     framework = f"++{rollout}.custom.agent_framework"
     runner = f"{framework}.agent_runners.task"
@@ -127,9 +127,14 @@ def overrides(backend, task, pd=False, *, smoke=False):
             f"++{rollout}.custom.qwen4_npu_pd=True",
             f"{rollout}.disaggregation.enabled=True",
             f"{rollout}.disaggregation.prefill_replicas=1",
-            f"{rollout}.disaggregation.decode_replicas=1",
+            f"{rollout}.disaggregation.decode_replicas={3 if pd_switch == 'rebalance' else 1}",
             f"{rollout}.disaggregation.transfer_backend=mooncake",
         ]
+        if pd_switch:
+            args += [
+                f"++{rollout}.custom.qwen4_pd_switch_interval=1",
+                f"{rollout}.enforce_eager=True",
+            ]
         for key in [*PD_ENV, "MC_TENT_CONF", "SGLANG_HOST_IP"]:
             args.append(f"++ray_kwargs.ray_init.runtime_env.env_vars.{key}=${{oc.env:{key}}}")
     return args
@@ -152,7 +157,15 @@ def main():
     parser.add_argument("--train", type=Path, help="agent training parquet")
     parser.add_argument("--val", type=Path, help="agent validation parquet")
     parser.add_argument("--pd", action="store_true", help="experimental 1P4 + 1D4 on eight dedicated Ascend devices")
+    parser.add_argument(
+        "--pd-switch", choices=("swap", "rebalance"),
+        help="alternate roles after weight updates (swap TP4 or rebalance 1P3D/2P2D TP2)",
+    )
     args = parser.parse_args()
+    if args.pd_switch and (not args.pd or args.backend != "sglang" or not args.smoke_dir):
+        parser.error("--pd-switch requires --pd, --backend sglang and a synchronous --smoke-dir")
+    if args.pd_switch and args.steps == 1:
+        parser.error("--pd-switch requires at least two steps")
     if args.steps is not None and args.steps < 1:
         parser.error("--steps must be positive")
     workspace = args.workspace.resolve()
@@ -174,7 +187,7 @@ def main():
             check_sources(workspace, report_status=not args.no_status, backend=args.backend)
         if args.check_sources:
             return
-        extra = overrides(args.backend, task, args.pd, smoke=bool(args.smoke_dir))
+        extra = overrides(args.backend, task, args.pd, smoke=bool(args.smoke_dir), pd_switch=args.pd_switch)
     except ValueError as exc:
         parser.error(str(exc))
     verl = workspace / "verl-qwen4"
@@ -208,7 +221,8 @@ def main():
         env.update({key: os.getenv(key, value) for key, value in PD_ENV.items()})
         if os.getenv("MC_TENT_CONF"):
             env["MC_TENT_CONF"] = str(Path(os.environ["MC_TENT_CONF"]).resolve())
-        env.update(NNODES="1", NDEVICES_PER_NODE="8", GEN_TP="4", ASCEND_RT_VISIBLE_DEVICES=PD_DEVICES)
+        tp = "2" if args.pd_switch == "rebalance" else "4"
+        env.update(NNODES="1", NDEVICES_PER_NODE="8", GEN_TP=tp, ASCEND_RT_VISIBLE_DEVICES=PD_DEVICES)
     for key, value in [("HF_MODEL_PATH", args.model), ("train_path", args.train), ("test_path", args.val)]:
         if value is None and execute:
             parser.error("Provide --model with --train and --val or --smoke-dir")

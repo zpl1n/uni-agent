@@ -35,7 +35,10 @@ def run_preflight(backend, options):
 def main(stage, steps=2):
     if steps < 1:
         raise ValueError("Expected a positive number of training steps")
-    if stage not in {"check-vllm", "check-sglang", "check-kernel", "vllm", "sglang", "pd-service", "pd-swap", "pd-rebalance", "pd-train"}:
+    training = {"pd-train", "pd-train-swap", "pd-train-rebalance"}
+    if stage not in {
+        "check-vllm", "check-sglang", "check-kernel", "vllm", "sglang", "pd-service", "pd-swap", "pd-rebalance", *training
+    }:
         raise ValueError(stage)
     backend = "vllm" if stage.endswith("vllm") else "sglang"
     live = not stage.startswith("check-")
@@ -63,7 +66,7 @@ def main(stage, steps=2):
         tent = OUT / "tent.json"
         tent.write_text(json.dumps(tent_config(host), indent=2))
         os.environ.update(SGLANG_HOST_IP=host, MC_TENT_CONF=str(tent), ASCEND_RT_VISIBLE_DEVICES="0,1,2,3,4,5,6,7")
-        if stage != "pd-train":
+        if stage not in training:
             run(
                 EXAMPLE / "pd_service.py",
                 "--run" if live else "--dry-run",
@@ -99,7 +102,11 @@ def main(stage, steps=2):
         "--steps",
         str(steps),
     ]
-    run(*args, *(["--pd"] if stage == "pd-train" else []))
+    if stage in training:
+        args.append("--pd")
+        if stage != "pd-train":
+            args.extend(("--pd-switch", stage.removeprefix("pd-train-")))
+    run(*args)
     if stage == "check-sglang":
         os.environ["LOG_DIR"] = str(OUT / "pd-config")
         run(*args, "--pd")

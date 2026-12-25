@@ -17,6 +17,7 @@ else:
     import watch
     from verify import verify
 
+TRAIN_STAGES = {"sglang", "vllm", "pd-train", "pd-train-swap", "pd-train-rebalance"}
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parents[3]
 TAG = "uni-agent-qwen4"
@@ -103,7 +104,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "stage",
-        choices=("check-vllm", "check-sglang", "check-kernel", "vllm", "sglang", "pd-service", "pd-swap", "pd-rebalance", "pd-train"),
+        choices=(
+            "check-vllm", "check-sglang", "check-kernel", "vllm", "sglang", "pd-service",
+            "pd-swap", "pd-rebalance", "pd-train", "pd-train-swap", "pd-train-rebalance",
+        ),
     )
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, default=WORKSPACE)
@@ -114,7 +118,9 @@ def main():
     )
     parser.add_argument("--image", required=True, help="trusted image with a Bash entrypoint and backend dependencies")
     args = parser.parse_args()
-    if args.steps < 1 or (args.steps != 2 and args.stage not in {"sglang", "vllm", "pd-train"}):
+    if args.stage.startswith("pd-train-") and args.steps < 2:
+        parser.error("Switching requires at least two training steps")
+    if args.steps < 1 or (args.steps != 2 and args.stage not in TRAIN_STAGES):
         parser.error("--steps must be positive and applies only to training stages")
     args.workspace, args.model = args.workspace.resolve(), args.model.resolve()
     if not (args.model / "model.safetensors.index.json").is_file():
@@ -169,7 +175,7 @@ def run_once(args, deadline=None):
             job = subprocess.CompletedProcess(cmd, status)
     (result / "job-exit-code").write_text(str(job.returncode) + "\n")
     issues = []
-    if live and args.stage in {"sglang", "vllm", "pd-train"}:
+    if live and args.stage in TRAIN_STAGES:
         summary = verify(result / "console.log", args.stage, args.steps)
         issues = summary["issues"]
         if job.returncode:

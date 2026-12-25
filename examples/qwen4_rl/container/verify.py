@@ -4,7 +4,7 @@ import math
 import re
 from collections import Counter
 
-TRACE = re.compile(r"UA_QWEN4_TRACE event=(ipc|r3) (.*)")
+TRACE = re.compile(r"UA_QWEN4_TRACE event=(ipc|r3|pd_pair) (.*)")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 SMOKE_BATCH = {
     "num_input_prompts": 16,
@@ -37,6 +37,8 @@ def verify(log, stage, expected_steps=2):
     steps = {}
     published = set()
     phases = Counter()
+    pairs = Counter()
+    slots = set()
     batches = []
     issues = []
     with log.open(encoding="utf-8", errors="replace") as source:
@@ -61,11 +63,15 @@ def verify(log, stage, expected_steps=2):
             if trace := TRACE.search(line):
                 detail = dict(re.findall(r"(\w+)=(\w+)", trace.group(2)))
                 try:
-                    if trace.group(1) == "r3":
+                    if trace.group(1) == "pd_pair":
+                        pairs[int(detail["step"]), int(detail["prefill_slot"]), int(detail["decode_slot"])] += 1
+                    elif trace.group(1) == "r3":
                         if detail.get("layers") == "40" and detail.get("topk") == "8" and int(detail["rows"]) > 0:
                             phases[detail["phase"]] += 1
                     elif int(detail["buckets"]) > 0 and int(detail["leader_bytes"]) > 0:
                         published.add((detail["role"], int(detail["replica"]), int(detail["version"])))
+                        if stage.startswith("pd-train-"):
+                            slots.add((int(detail["slot"]), int(detail["version"])))
                 except (KeyError, ValueError):
                     issues.append(f"Incomplete {trace.group(1)} trace")
     if len(batches) != expected_steps:
@@ -100,6 +106,22 @@ def verify(log, stage, expected_steps=2):
         if phases[phase] != expected_steps:
             issues.append(f"Expected {expected_steps} R3 {phase} input traces, saw {phases[phase]}")
     replicas = {"sglang": [("combined", 0), ("combined", 1)], "pd-train": [("prefill", 0), ("decode", 0)]}
+    if stage in {"pd-train-swap", "pd-train-rebalance"}:
+        size = 2 if stage == "pd-train-swap" else 4
+        expected_slots = {(slot, version) for slot in range(size) for version in range(expected_steps + 1)}
+        if slots != expected_slots:
+            issues.append(f"Missing or unexpected IPC slot versions: {sorted(expected_slots ^ slots)}")
+        if expected_steps < 2 or {key[0] for key in pairs} != set(range(expected_steps)):
+            issues.append("Missing or unexpected PD routing versions")
+        for version in range(expected_steps):
+            prefill = {0}
+            if version % 2:
+                prefill = {1} if size == 2 else {0, 3}
+            expected_pairs = {(p, d) for p in prefill for d in set(range(size)) - prefill}
+            actual = {(p, d): n for (v, p, d), n in pairs.items() if v == version}
+            if set(actual) != expected_pairs or sum(actual.values()) != SMOKE_BATCH["num_success_outputs"]:
+                issues.append(f"Unexpected PD routes at v{version}: {actual}")
+        replicas[stage] = replicas["pd-train"]
     for role, replica in replicas.get(stage, []):
         for version in range(expected_steps + 1):
             if (role, replica, version) not in published:
@@ -111,5 +133,7 @@ def verify(log, stage, expected_steps=2):
         "rollout_batches": batches,
         "r3_input_phases": dict(phases),
         "ipc": sorted(published),
+        "ipc_slots": sorted(slots),
+        "pd_pairs": sorted((*key, count) for key, count in pairs.items()),
         "issues": issues,
     }

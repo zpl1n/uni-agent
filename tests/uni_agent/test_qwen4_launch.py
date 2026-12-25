@@ -39,6 +39,21 @@ def test_smoke_preview_and_pd_opt_in(monkeypatch, capsys):
     assert "train.parquet" in preview and "val.parquet" in preview
 
 
+@pytest.mark.parametrize("mode,tp,decoders", [("swap", 4, 1), ("rebalance", 2, 3)])
+def test_switchable_smoke_layout(monkeypatch, capsys, mode, tp, decoders):
+    args = ["launch.py", "--pd", "--smoke-dir", "demo", "--pd-switch", mode]
+    monkeypatch.setattr(sys, "argv", args)
+    launch.main()
+    preview = capsys.readouterr().out
+    assert f"GEN_TP={tp}" in preview
+    assert f"disaggregation.decode_replicas={decoders}" in preview
+    assert "qwen4_pd_switch_interval=1" in preview
+    assert "enforce_eager=True" in preview
+    monkeypatch.setattr(sys, "argv", [*args, "--steps", "1"])
+    with pytest.raises(SystemExit):
+        launch.main()
+
+
 def test_smoke_steps_override_and_validation(monkeypatch, capsys):
     argv = ["launch.py", "--smoke-dir", "demo", "--pd", "--steps"]
     monkeypatch.setattr(sys, "argv", [*argv, "50"])
