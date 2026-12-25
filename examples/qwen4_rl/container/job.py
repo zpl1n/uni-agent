@@ -35,7 +35,7 @@ def run_preflight(backend, options):
 def main(stage, steps=2):
     if steps < 1:
         raise ValueError("Expected a positive number of training steps")
-    if stage not in {"check-vllm", "check-sglang", "check-kernel", "vllm", "sglang", "pd-service", "pd-train"}:
+    if stage not in {"check-vllm", "check-sglang", "check-kernel", "vllm", "sglang", "pd-service", "pd-swap", "pd-rebalance", "pd-train"}:
         raise ValueError(stage)
     backend = "vllm" if stage.endswith("vllm") else "sglang"
     live = not stage.startswith("check-")
@@ -80,6 +80,8 @@ def main(stage, steps=2):
                 "--tokens",
                 "1",
                 "16",
+                *(["--switch-mode", stage[3:], "--max-logprob-diff", "0.0001"]
+                  if stage in {"pd-swap", "pd-rebalance"} else []),
             )
             if live:
                 return

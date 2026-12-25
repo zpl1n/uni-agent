@@ -103,7 +103,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "stage",
-        choices=("check-vllm", "check-sglang", "check-kernel", "vllm", "sglang", "pd-service", "pd-train"),
+        choices=("check-vllm", "check-sglang", "check-kernel", "vllm", "sglang", "pd-service", "pd-swap", "pd-rebalance", "pd-train"),
     )
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, default=WORKSPACE)
@@ -169,7 +169,7 @@ def run_once(args, deadline=None):
             job = subprocess.CompletedProcess(cmd, status)
     (result / "job-exit-code").write_text(str(job.returncode) + "\n")
     issues = []
-    if live and args.stage != "pd-service":
+    if live and args.stage in {"sglang", "vllm", "pd-train"}:
         summary = verify(result / "console.log", args.stage, args.steps)
         issues = summary["issues"]
         if job.returncode:

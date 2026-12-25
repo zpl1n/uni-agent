@@ -55,6 +55,33 @@ def test_invalid_plan_rejected(extra):
         pd.main([*ARGS, *extra])
 
 
+@pytest.mark.parametrize(
+    "mode,tp,roles", [("swap", 4, ["prefill", "decode"]), ("rebalance", 2, ["prefill", "decode", "flex"])]
+)
+def test_switch_plan_uses_disjoint_devices_and_bootstrap_ports(mode, tp, roles, capsys):
+    pd.main([*ARGS, "--switch-mode", mode])
+    services = json.loads(capsys.readouterr().out)["services"]
+    assert list(services) == ["reference", *roles]
+    assert "--enable-pd-role-switch" not in services["reference"]["cmd"]
+    for i, name in enumerate(roles):
+        service = services[name]
+        cmd = service["cmd"]
+        assert int(cmd[cmd.index("--base-gpu-id") + 1]) == i * tp
+        assert int(cmd[cmd.index("--tp-size") + 1]) == tp
+        assert int(cmd[cmd.index("--disaggregation-bootstrap-port") + 1]) == 8998 + i
+        assert "--enable-pd-role-switch" in cmd
+        assert service["role"] == ("prefill" if name == "prefill" else "decode")
+
+
+@pytest.mark.parametrize("extra", [
+    ["--bootstrap-port", "65534"], ["--bootstrap-port", "29998"], ["--base-port", "65533"],
+    ["--switch-cycles", "0"], ["--reference-only"],
+])
+def test_switch_plan_rejects_conflicting_options(extra):
+    with pytest.raises(SystemExit):
+        pd.main([*ARGS, "--switch-mode", "rebalance", *extra])
+
+
 def test_preflight_rejects_wrong_devices_and_quantization(tmp_path, monkeypatch):
     args = SimpleNamespace(sglang_root=tmp_path, model=tmp_path)
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "4,5,6,7")
@@ -71,7 +98,7 @@ def test_preflight_rejects_wrong_devices_and_quantization(tmp_path, monkeypatch)
 
 @pytest.fixture
 def supervisor(tmp_path, monkeypatch):
-    children = {role: Mock(pid=100 + i) for i, role in enumerate(pd.ROLES)}
+    children = {role: Mock(pid=100 + i) for i, role in enumerate((*pd.ROLES, "flex"))}
     signals = Mock()
     monkeypatch.setattr(pd, "sys", SimpleNamespace(platform="linux", executable=sys.executable))
     monkeypatch.setattr(pd, "signal", SimpleNamespace(SIGTERM=15, SIGKILL=9, signal=Mock()))
@@ -95,7 +122,7 @@ def supervisor(tmp_path, monkeypatch):
         name = cmd[cmd.index("--served-model-name") + 1]
         port = cmd[cmd.index("--port") + 1]
         names[f"http://127.0.0.1:{port}"] = (role, name)
-        return children[role]
+        return children["flex" if name.endswith("-flex") else role]
 
     def get(url, timeout):
         base, path = url.rsplit("/", 1)
@@ -160,8 +187,8 @@ def test_local_reference_replayed_after_releasing_devices(tmp_path, monkeypatch,
         call(101, 9),
         call(102, 9),
     ]
-    for child in supervisor.children.values():
-        child.wait.assert_called_once()
+    for role in pd.ROLES:
+        supervisor.children[role].wait.assert_called_once()
 
 
 @pytest.mark.parametrize("failure", ["timeout", "exit", "foreign"])
@@ -205,3 +232,57 @@ def test_reference_only_requires_no_mooncake_address(tmp_path, monkeypatch, supe
     pd.subprocess.Popen.assert_called_once()
     assert supervisor.signals.call_args_list == [call(100, 15), call(100, 9)]
     assert not list(tmp_path.glob("*/tent.json"))
+
+
+@pytest.mark.parametrize("mode", ["swap", "rebalance"])
+def test_switches_round_trip_without_restarting_children(monkeypatch, supervisor, tmp_path, mode):
+    pairs, calls = [], []
+    original = supervisor.opener.open.side_effect
+
+    def respond(req, timeout):
+        if isinstance(req, str):
+            return original(req, timeout)
+        url, path = req.full_url.rsplit("/", 1)
+        assert path == "pd_role_switch"
+        old, name = supervisor.names[url]
+        body = json.loads(req.data)
+        target = body["new_role"]
+        calls.append((body["prepare_only"], old, target))
+        if not body["prepare_only"]:
+            supervisor.names[url] = (target, name)
+        return io.BytesIO(json.dumps({"success": True, "old_role": old, "new_role": target}).encode())
+
+    def probe(args, *unused, **kwargs):
+        assert supervisor.names[args.prefill][0] == "prefill"
+        assert supervisor.names[args.decode][0] == "decode"
+        pairs.append((int(args.prefill[-1]), int(args.decode[-1]), args.bootstrap_port))
+        return {"routes_equal": True, "max_logprob_diff": 0}
+
+    monkeypatch.setattr(pd.probe_pd, "generate", Mock(return_value={}))
+    monkeypatch.setattr(pd.probe_pd, "sampled", Mock())
+    monkeypatch.setattr(pd.probe_pd, "routes", Mock())
+    monkeypatch.setattr(pd.probe_pd, "probe", probe)
+    supervisor.opener.open.side_effect = respond
+    pd.main([*supervisor.argv, "--tokens", "1", "--switch-mode", mode])
+    primary = (1, 2, 8998)
+    if mode == "swap":
+        assert pairs == [primary, (2, 1, 8999), primary]
+        assert [c[0] for c in calls] == [True, True, False, False] * 2
+        assert pd.subprocess.Popen.call_count == 3
+    else:
+        assert pairs == [primary, (1, 3, 8998), primary, (3, 2, 9000), primary, (1, 3, 8998)]
+        assert [c[0] for c in calls] == [True, False] * 2
+        assert pd.subprocess.Popen.call_count == 4
+    assert len(list(tmp_path.glob("*/result-*.json"))) == len(pairs)
+
+
+def test_switch_rejection_fails_closed(monkeypatch, tmp_path):
+    children = {"p": Mock(pid=81), "d": Mock(pid=82)}
+    services = {"p": {"role": "prefill"}, "d": {"role": "decode"}}
+    request = Mock(side_effect=[{}, RuntimeError("busy")])
+    monkeypatch.setattr(pd, "check_alive", Mock())
+    monkeypatch.setattr(pd, "switch_request", request)
+    with pytest.raises(RuntimeError, match="busy"):
+        pd.switch_roles(children, services, {"p": "decode", "d": "prefill"}, tmp_path, 1, 120)
+    assert all(call.args[2] is True for call in request.call_args_list)
+    assert services["p"]["role"] == "prefill"

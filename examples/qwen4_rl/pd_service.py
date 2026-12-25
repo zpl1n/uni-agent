@@ -1,4 +1,4 @@
-"""Compare standalone SGLang TP4 and 1P4 + 1D4 on eight dedicated Ascend 950DT devices."""
+"""Compare SGLang reference, static PD and in-process PD role switches on Ascend 950DT."""
 
 import argparse
 import ipaddress
@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -39,10 +40,23 @@ def tent_config(host):
     }
 
 
+def slots(args):
+    if args.reference_only:
+        return ROLES[:1]
+    return (*ROLES, "flex") if args.switch_mode == "rebalance" else ROLES
+
+
+def bootstrap(args, index):
+    # A switchable decoder also owns a local bootstrap server from startup.
+    return args.bootstrap_port + (index - 1 if args.switch_mode else 0)
+
+
 def plan(args, directory):
     services = {}
-    for offset, role in enumerate(ROLES[:1] if args.reference_only else ROLES):
-        name = f"{directory.name}-{role}"
+    tp = 2 if args.switch_mode == "rebalance" else 4
+    for offset, slot in enumerate(slots(args)):
+        role = "decode" if slot == "flex" else slot
+        name = f"{directory.name}-{slot}"
         port = args.base_port + offset
         env = {
             "ASCEND_RT_VISIBLE_DEVICES": DEVICES,
@@ -71,9 +85,9 @@ def plan(args, directory):
             "--device",
             "npu",
             "--tp-size",
-            "4",
+            str(tp),
             "--base-gpu-id",
-            "4" if role == "decode" else "0",
+            str(max(0, offset - 1) * tp),
             "--dtype",
             "bfloat16",
             "--qsa-indexer-dtype",
@@ -110,10 +124,19 @@ def plan(args, directory):
                     "--disaggregation-transfer-backend",
                     "mooncake",
                     "--disaggregation-bootstrap-port",
-                    str(args.bootstrap_port),
+                    str(bootstrap(args, offset)),
                 ]
             )
-        services[role] = {"cmd": cmd, "env": env, "name": name, "url": f"http://{LOOPBACK}:{port}"}
+            if args.switch_mode:
+                cmd.append("--enable-pd-role-switch")
+        services[slot] = {
+            "cmd": cmd,
+            "env": env,
+            "name": name,
+            "url": f"http://{LOOPBACK}:{port}",
+            "role": role if offset else "null",
+            "bootstrap": bootstrap(args, offset) if offset else None,
+        }
     return services
 
 
@@ -137,9 +160,9 @@ def inputs(args):
     probe_pd.payload_for(ids, max(args.tokens))
     if max(ids) >= text["vocab_size"] or len(ids) + max(args.tokens) > args.context_length:
         raise ValueError("Prompt exceeds the vocabulary or requested context length")
-    ports = [args.base_port]
+    ports = set(range(args.base_port, args.base_port + len(slots(args))))
     if not args.reference_only:
-        ports += [args.base_port + 1, args.base_port + 2, args.bootstrap_port]
+        ports.update(bootstrap(args, i) for i in range(1, len(slots(args))))
         with socket.socket() as sock:
             sock.bind((args.rpc_host, 0))
     for port in ports:
@@ -175,7 +198,7 @@ def wait_ready(children, services, timeout):
                     info = json.load(response)
             except OSError:
                 continue
-            expected = "null" if role == "reference" else role
+            expected = service["role"]
             if info.get("served_model_name") != service["name"] or info.get("disaggregation_mode") != expected:
                 raise RuntimeError(f"Unexpected service on {service['url']} for {role}")
             pending.remove(role)
@@ -216,6 +239,72 @@ def running(services, roles, directory, timeout):
             child.wait(timeout=30)
 
 
+def switch_request(service, target, prepare, timeout):
+    body = json.dumps({"new_role": target, "prepare_only": prepare}).encode()
+    req = urllib.request.Request(
+        service["url"] + "/pd_role_switch", data=body, headers={"Content-Type": "application/json"}
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"{service['name']} rejected switch: {exc.read(1024)!r}") from exc
+    if (
+        result.get("success") is not True
+        or result.get("old_role") != service["role"]
+        or result.get("new_role") != target
+    ):
+        raise RuntimeError(f"Unexpected PD role switch response: {result}")
+    return result
+
+
+def switch_roles(children, services, changes, directory, epoch, timeout):
+    # Only called between completed paired probes. Preflight all participants
+    # before the first mutation. On any failure the supervisor closes this run.
+    started = time.monotonic()
+    for prepare in (True, False):
+        for slot, target in changes.items():
+            check_alive(children)
+            reply = switch_request(services[slot], target, prepare, timeout)
+            event = {"epoch": epoch, "slot": slot, "pid": children[slot].pid, "prepare": prepare, **reply}
+            with (directory / "switches.jsonl").open("a", encoding="utf-8") as log:
+                print(json.dumps(event), file=log)
+            if not prepare:
+                services[slot]["role"] = target
+    wait_ready(children, services, timeout)
+    return time.monotonic() - started
+
+
+def verify_topology(args, children, services, directory, ids, text, references, epoch, elapsed):
+    pools = {role: [s for s in children if services[s]["role"] == role] for role in ("prefill", "decode")}
+    if not all(pools.values()):
+        raise RuntimeError(f"Incomplete PD topology: {pools}")
+    print(json.dumps({"epoch": epoch, "slots": pools, "switch_seconds": elapsed}), flush=True)
+    for p in pools["prefill"]:
+        for d in pools["decode"]:
+            for tokens, reference in references.items():
+                check_alive(children)
+                request = argparse.Namespace(
+                    prefill=services[p]["url"],
+                    decode=services[d]["url"],
+                    bootstrap_host=LOOPBACK,
+                    bootstrap_port=services[p]["bootstrap"],
+                    timeout=args.timeout,
+                    tokens=tokens,
+                )
+                result = probe_pd.probe(request, ids, text, reference_output=reference)
+                result.update(epoch=epoch, prefill=p, decode=d, p_pid=children[p].pid, d_pid=children[d].pid)
+                tag = f"{epoch}-{p}-{d}-" if args.switch_mode else ""
+                path = directory / f"result-{tag}{tokens}.json"
+                path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+                print(json.dumps(result), flush=True)
+                if not result["routes_equal"]:
+                    raise ValueError("PD expert routes differ from the reference")
+                if args.max_logprob_diff is not None and result["max_logprob_diff"] > args.max_logprob_diff:
+                    raise ValueError("PD logprob difference exceeds --max-logprob-diff")
+
+
 def run(args):
     ids, text = inputs(args)
     args.log_dir.mkdir(parents=True, exist_ok=True)
@@ -236,24 +325,15 @@ def run(args):
     if args.reference_only:
         return
     (directory / "tent.json").write_text(json.dumps(tent_config(args.rpc_host), indent=2), encoding="utf-8")
-    with running(services, ("prefill", "decode"), directory, args.startup_timeout) as children:
-        for tokens, reference in references.items():
-            check_alive(children)
-            request = argparse.Namespace(
-                prefill=services["prefill"]["url"],
-                decode=services["decode"]["url"],
-                bootstrap_host=LOOPBACK,
-                bootstrap_port=args.bootstrap_port,
-                timeout=args.timeout,
-                tokens=tokens,
-            )
-            result = probe_pd.probe(request, ids, text, reference_output=reference)
-            (directory / f"result-{tokens}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-            print(json.dumps(result), flush=True)
-            if not result["routes_equal"]:
-                raise ValueError("PD expert routes differ from the reference")
-            if args.max_logprob_diff is not None and result["max_logprob_diff"] > args.max_logprob_diff:
-                raise ValueError("PD logprob difference exceeds --max-logprob-diff")
+    with running(services, slots(args)[1:], directory, args.startup_timeout) as children:
+        verify_topology(args, children, services, directory, ids, text, references, 0, 0)
+        if args.switch_mode:
+            moving = ("flex",) if args.switch_mode == "rebalance" else ("prefill", "decode")
+            opposite = {"prefill": "decode", "decode": "prefill"}
+            for epoch in range(1, 2 * args.switch_cycles + 1):
+                changes = {slot: opposite[services[slot]["role"]] for slot in moving}
+                elapsed = switch_roles(children, services, changes, directory, epoch, args.timeout)
+                verify_topology(args, children, services, directory, ids, text, references, epoch, elapsed)
 
 
 def main(argv=None):
@@ -262,6 +342,10 @@ def main(argv=None):
     mode.add_argument("--dry-run", action="store_true", help="preview the two phases without reading inputs (default)")
     mode.add_argument("--run", action="store_true", help="use the reserved eight NPUs and a trusted checkpoint")
     parser.add_argument("--reference-only", action="store_true", help="stop after the non-PD TP4 check")
+    parser.add_argument(
+        "--switch-mode", choices=("swap", "rebalance"), help="swap two TP4 roles or rebalance three TP2 instances"
+    )
+    parser.add_argument("--switch-cycles", type=int, default=1, help="number of round trips")
     parser.add_argument("--sglang-root", type=Path, default=Path(__file__).resolve().parents[3] / "sglang")
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--input-ids", type=Path, required=True, help="JSON array of text token IDs")
@@ -269,7 +353,7 @@ def main(argv=None):
     parser.add_argument("--log-dir", type=Path, default=Path("pd-logs"))
     parser.add_argument("--tokens", nargs="+", type=int, default=[1, 16])
     parser.add_argument("--context-length", default=8192, type=int)
-    parser.add_argument("--base-port", default=30000, type=int, help="first of three consecutive HTTP ports")
+    parser.add_argument("--base-port", default=30000, type=int, help="first consecutive HTTP port")
     parser.add_argument("--bootstrap-port", default=8998, type=int)
     parser.add_argument("--startup-timeout", default=1800, type=int)
     parser.add_argument("--timeout", default=300, type=int, help="timeout per /generate request")
@@ -277,12 +361,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if min(*args.tokens, args.context_length, args.timeout, args.startup_timeout) < 1:
         parser.error("Token counts, context length and timeouts must be positive")
-    if not 0 < args.base_port <= 65533 or not 0 < args.bootstrap_port <= 65535:
+    if args.switch_cycles < 1 or (args.switch_cycles != 1 and not args.switch_mode):
+        parser.error("Positive --switch-cycles requires --switch-mode")
+    if args.reference_only and args.switch_mode:
+        parser.error("--reference-only and --switch-mode are mutually exclusive")
+    last_http = args.base_port + len(slots(args)) - 1
+    last_bootstrap = bootstrap(args, len(slots(args)) - 1)
+    if args.base_port < 1 or last_http > 65535 or args.bootstrap_port < 1 or last_bootstrap > 65535:
         parser.error("Invalid port")
     if args.max_logprob_diff is not None and not (0 <= args.max_logprob_diff < math.inf):
         parser.error("Invalid logprob tolerance")
     if not args.reference_only:
-        if args.bootstrap_port in range(args.base_port, args.base_port + 3):
+        if args.bootstrap_port <= last_http and last_bootstrap >= args.base_port:
             parser.error("Bootstrap and HTTP ports must differ")
         try:
             host = ipaddress.IPv4Address(args.rpc_host)
