@@ -140,6 +140,7 @@ def train(stage, steps):
         VERL_LOGGING_LEVEL="INFO",
         MAX_JOBS="2",
         MF_PROTOCOL="device_sdma",
+        SGLANG_NPU_KEEP_KV_RESIDENT="1",
         SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT="on",
         ROLLOUT_GPU_MEM_UTIL="0.93" if stage == "pd-train-rebalance" else "0.72",
     )

@@ -126,6 +126,7 @@ def test_training_uses_read_only_sources_and_shared_entrypoint(tmp_path, monkeyp
     monkeypatch.setattr(job.socket, "gethostbyname", lambda _: "192.0.2.1")
     a3.train(stage, 3)
     assert a3.os.environ["MF_PROTOCOL"] == "device_sdma"
+    assert a3.os.environ["SGLANG_NPU_KEEP_KV_RESIDENT"] == "1"
     assert a3.os.environ["ROLLOUT_GPU_MEM_UTIL"] == fraction
     assert a3.os.environ["RAY_DEDUP_LOGS"] == "0"
     assert calls[1][-3:] == ("--kernel", "--kernel-arch", "2201")
