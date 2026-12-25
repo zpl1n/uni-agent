@@ -82,3 +82,31 @@ def test_live_or_unrecognized_pid_yields_immediately(monkeypatch, previous, aliv
     other, _ = watch.process_snapshot("owned", previous)
     assert other == {123}
     assert watch.sample.call_count == 1
+
+
+@pytest.mark.parametrize("status", [0, 1, None])
+def test_job_exit_during_telemetry_timeout(monkeypatch, status):
+    job = Mock(returncode=None)
+    job.poll.side_effect = lambda: job.returncode
+
+    def finish(code):
+        job.returncode = code
+
+    def snapshot(cid, previous):
+        finish(status)
+        return None, set()
+
+    monkeypatch.setattr(watch, "sample", lambda: set())
+    monkeypatch.setattr(watch, "owned_container", lambda path, name: "owned")
+    monkeypatch.setattr(watch, "process_snapshot", snapshot)
+    monkeypatch.setattr(watch.subprocess, "Popen", Mock(return_value=job))
+    stop = Mock(side_effect=lambda *args, **kwargs: finish(143))
+    monkeypatch.setattr(watch.subprocess, "run", stop)
+
+    result = watch.run_guarded(["docker", "run", "--name", "test"], None, float("inf"))
+    if status is None:
+        assert result == (143, True)
+        stop.assert_called_once_with(["docker", "stop", "-t", "15", "owned"], check=True, timeout=60)
+    else:
+        assert result == (status, False)
+        stop.assert_not_called()

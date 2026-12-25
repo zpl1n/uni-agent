@@ -130,6 +130,10 @@ def run_guarded(cmd, log, deadline, interval=8):
                     cid = owned_container(cidfile, name)
                     if cid:
                         other, previous = process_snapshot(cid, previous)
+                        # The Docker client can finish while npu-smi is blocked during
+                        # teardown. A completed run must still go through verification.
+                        if job.poll() is not None:
+                            break
                         if other is None or other or time.time() >= deadline:
                             reason = "telemetry unavailable" if other is None else (
                                 f"{len(other)} external processes" if other else "deadline"

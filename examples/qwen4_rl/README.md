@@ -26,7 +26,7 @@ Ascend 950 不支持对 NZ 格式的 MoE gate/up 权重切片执行原地 `copy_
 
 ## 运行时切换 P/D 角色
 
-以下阶段均为显式开启的实验。上面的静态 PD 结果不代表动态切换已通过实卡验证。保持实例的设备、TP 宽度和权重刷新目标不变。每个实例有独立的 Bootstrap 端口，切换前等待当前请求完成，逐个预检再提交。出现部分切换、版本不一致或响应异常时停止该轮，重新启动实例后再恢复服务。
+以下阶段需要显式开启。切换时保持实例的设备、TP 宽度和权重刷新目标不变。每个实例有独立的 Bootstrap 端口，切换前等待当前请求完成，逐个预检再提交。出现部分切换、版本不一致或响应异常时停止该轮，重新启动实例后再恢复服务。
 
 | 阶段 | 初始拓扑与切换 | 验收依据 |
 | --- | --- | --- |
@@ -43,6 +43,35 @@ Ascend 950 不支持对 NZ 格式的 MoE gate/up 权重切片执行原地 `copy_
 python3 examples/qwen4_rl/launch.py --dry-run --pd --smoke-dir "$SMOKE_DIR" --pd-switch swap --steps 3
 python3 examples/qwen4_rl/launch.py --dry-run --pd --smoke-dir "$SMOKE_DIR" --pd-switch rebalance --steps 3
 ```
+
+### 代码分工和调用路径
+
+- 独立推理从 [pd_service.py](pd_service.py) 的 `switch_roles()` 发起预检和提交。每个实例使用独立的临时管理密钥，管理请求走本机 `/pd_role_switch`。切换结束后，`verify_topology()` 对每一对 P、D 单独发请求。
+- 训练从 [launch.py](launch.py) 的 `--pd-switch` 进入。[sglang_pd_replica.py](https://github.com/zpl1n/verl/blob/8fcdb48397b35bd8c56e47837becabd6e9d33deb/verl/workers/rollout/sglang/sglang_pd_replica.py) 为每个实例分配独立的 Bootstrap 端口。每个物理实例对应固定的权重刷新通道。
+- [PDRouteTable](https://github.com/zpl1n/verl/blob/8fcdb48397b35bd8c56e47837becabd6e9d33deb/verl/workers/rollout/sglang/utils/pd_switch.py) 在新权重版本的第一个请求到来时检查在途请求数，由 [async_sglang_server.py](https://github.com/zpl1n/verl/blob/8fcdb48397b35bd8c56e47837becabd6e9d33deb/verl/workers/rollout/sglang/async_sglang_server.py) 核对所有实例的版本和角色，直接调用 SGLang 的 `pd_role_switch()`。全部提交成功后更新路由表，按当前 P 的端口派发请求。若预检或提交失败，拒绝继续派发。
+- SGLang 的 [handle_pd_role_switch()](https://github.com/zpl1n/sglang/blob/9c1774475f450dba05f922a8db297a31bde06795/python/sglang/srt/disaggregation/role_switch.py) 已实现角色切换。新增的 NPU 分支在显式关闭 Decode 计算图时跳过图内存检查和捕获，保持 eager 执行。
+- [sglang_rollout.py](https://github.com/zpl1n/verl/blob/8fcdb48397b35bd8c56e47837becabd6e9d33deb/verl/workers/rollout/sglang/sglang_rollout.py) 记录物理实例编号和已确认的权重版本。[verify.py](container/verify.py) 核对每个版本的实际请求配对、完成数、权重发布、R3 回放和训练指标。FSDP-Turbo 的权重更新接口保持不变。
+
+### Qwen4-35B-A3B 单机实测
+
+独立推理在昇腾上使用同一条 45 token 输入，分别生成 1 和 16 个 token。每轮遍历该布局下的所有 P/D 配对，逐次和相同 TP 的非分离推理结果对照。
+
+| 阶段 | 实例角色变化 | 去程 | 回程 | 通过的请求数 |
+| --- | --- | ---: | ---: | ---: |
+| `pd-swap` | 两个 TP4 实例互换后复原 | 31.03 s | 31.70 s | 6/6 |
+| `pd-rebalance` | 第三个 TP2 实例 D → P → D | 16.96 s | 18.54 s | 12/12 |
+
+所有实例的服务 PID 保持不变。三实例实验中，第三个实例先接收第一个实例的预填充结果，切换后向第二个实例发送预填充结果，切回后再次负责解码。全部请求的首 token 交接、输出 token ID 和专家路由均与对照一致，最大 logprob 绝对差为 0。表中用时包含角色预检、提交和服务就绪检查，每种配置只测了一次往返。请求在切换前已完成，未测试并发流量下的服务可用性。
+
+在 Uni-Agent + SGLang + FSDP-Turbo 的同步训练中，`pd-train-swap` 以两个 TP4 实例运行了 3 步。表中的实例编号从 0 开始，箭头从 P 指向 D。
+
+| 训练步 | 采样权重版本 | P → D | 完成输出 | 更新后的权重版本 | Actor 梯度范数 |
+| --- | --- | --- | ---: | --- | ---: |
+| 1 | v0 | 0 → 1 | 32 | v1 | 8.0318 |
+| 2 | v1 | 1 → 0 | 32 | v2 | 3.1213 |
+| 3 | v2 | 0 → 1 | 32 | v3 | 5.0887 |
+
+两个实例都确认了 v0 到 v3 的权重。每步的训练与评估均记录了 40 层、top-8 的 R3 输入，最大轨迹滞后为 0。容器退出码为 0，退出期间的设备查询超时触发了重复调度。用同一版 `verify()` 复核完整训练日志，未发现异常。守护程序现会在设备查询返回后复查容器进程的退出状态。四实例 `pd-train-rebalance` 尚未完成实卡验证。
 
 ## 源码准备
 
