@@ -62,11 +62,13 @@ def test_resident_kv_bounds_smoke_sync_memory(monkeypatch, capsys, mode):
     launch.main()
     preview = capsys.readouterr().out
     assert "max_total_tokens=" not in preview and "update_weights_bucket_megabytes=" not in preview
+    assert "qwen4_flattened_ipc" not in preview
     monkeypatch.setenv("SGLANG_NPU_KEEP_KV_RESIDENT", "1")
     launch.main()
     preview = capsys.readouterr().out
     assert "engine_kwargs.sglang.max_total_tokens=4096" in preview
     assert ("checkpoint_engine.update_weights_bucket_megabytes=256" in preview) == (mode == "rebalance")
+    assert ("custom.qwen4_flattened_ipc=True" in preview) == (mode == "rebalance")
 
 
 def test_smoke_steps_override_and_validation(monkeypatch, capsys):

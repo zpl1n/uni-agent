@@ -47,10 +47,10 @@ python3 examples/qwen4_rl/launch.py --dry-run --pd --smoke-dir "$SMOKE_DIR" --pd
 ### 代码分工和调用路径
 
 - 独立推理从 [pd_service.py](pd_service.py) 的 `switch_roles()` 发起预检和提交。每个实例使用独立的临时管理密钥，管理请求走本机 `/pd_role_switch`。切换结束后，`verify_topology()` 对每一对 P、D 单独发请求。
-- 训练从 [launch.py](launch.py) 的 `--pd-switch` 进入。[sglang_pd_replica.py](https://github.com/zpl1n/verl/blob/59d7249716a251897943fe70b048249c9ab69688/verl/workers/rollout/sglang/sglang_pd_replica.py) 为每个实例分配独立的 Bootstrap 端口。每个物理实例对应固定的权重刷新通道。
-- [PDRouteTable](https://github.com/zpl1n/verl/blob/59d7249716a251897943fe70b048249c9ab69688/verl/workers/rollout/sglang/utils/pd_switch.py) 在新权重版本的第一个请求到来时检查在途请求数，由 [async_sglang_server.py](https://github.com/zpl1n/verl/blob/59d7249716a251897943fe70b048249c9ab69688/verl/workers/rollout/sglang/async_sglang_server.py) 核对所有实例的版本和角色，直接调用 SGLang 的 `pd_role_switch()`。全部提交成功后更新路由表，按当前 P 的端口派发请求。若预检或提交失败，拒绝继续派发。
+- 训练从 [launch.py](launch.py) 的 `--pd-switch` 进入。[sglang_pd_replica.py](https://github.com/zpl1n/verl/blob/8a507937184a99dd0b63c513a71f5f4168d3d469/verl/workers/rollout/sglang/sglang_pd_replica.py) 为每个实例分配独立的 Bootstrap 端口。每个物理实例对应固定的权重刷新通道。
+- [PDRouteTable](https://github.com/zpl1n/verl/blob/8a507937184a99dd0b63c513a71f5f4168d3d469/verl/workers/rollout/sglang/utils/pd_switch.py) 在新权重版本的第一个请求到来时检查在途请求数，由 [async_sglang_server.py](https://github.com/zpl1n/verl/blob/8a507937184a99dd0b63c513a71f5f4168d3d469/verl/workers/rollout/sglang/async_sglang_server.py) 核对所有实例的版本和角色，直接调用 SGLang 的 `pd_role_switch()`。全部提交成功后更新路由表，按当前 P 的端口派发请求。若预检或提交失败，拒绝继续派发。
 - SGLang 的 [handle_pd_role_switch()](https://github.com/zpl1n/sglang/blob/b890b57661b69376ccde0e7a33dba5090be43535/python/sglang/srt/disaggregation/role_switch.py) 已实现角色切换。新增的 NPU 分支在显式关闭 Decode 计算图时跳过图内存检查和捕获，保持 eager 执行。
-- [sglang_rollout.py](https://github.com/zpl1n/verl/blob/59d7249716a251897943fe70b048249c9ab69688/verl/workers/rollout/sglang/sglang_rollout.py) 记录物理实例编号和已确认的权重版本。[verify.py](container/verify.py) 核对每个版本的实际请求配对、完成数、权重发布、R3 回放和训练指标。FSDP-Turbo 的权重更新接口保持不变。
+- [sglang_rollout.py](https://github.com/zpl1n/verl/blob/8a507937184a99dd0b63c513a71f5f4168d3d469/verl/workers/rollout/sglang/sglang_rollout.py) 记录物理实例编号和已确认的权重版本。[verify.py](container/verify.py) 核对每个版本的实际请求配对、完成数、权重发布、R3 回放和训练指标。FSDP-Turbo 的权重更新接口保持不变。
 
 ### Qwen4-35B-A3B 单机实测
 
@@ -113,7 +113,7 @@ python3 examples/qwen4_rl/container/a3.py pd-train-rebalance \
 
 `pd-train-rebalance` 使用四个 TP2 实例，三步依次运行 1P3D、2P2D 和 1P3D。要在两个 TP4 实例之间互换角色，将阶段改为 `pd-train-swap`。两个阶段均在权重更新边界切换。动态 PD 冒烟训练将 `max_num_seqs` 限制为 8，与任务并发上限一致，避免关闭 Radix 缓存时按默认并发预留过多循环状态。每步仍有 16 个问题，每题采样 2 次。
 
-A3 训练会启用 `SGLANG_NPU_KEEP_KV_RESIDENT=1`。在使用 MemFabric SDMA 的环境中，注销后立即解除 KV 的物理映射可能触发 `aclrtUnmapMem` 失败。该配置从分配时就将 KV 与可卸载的权重分开。训练期间 KV 缓冲区仍占显存，调度器照常清空缓存并注销和重新注册通信缓冲区，权重继续按阶段卸载和恢复。该选项不会跨步骤复用已生成的 KV。保留 KV 时，动态 PD 冒烟训练将每个实例的 token 容量上限设为 4096，覆盖 8 个并发会话各 320 个 token 及分页开销。TP2 另外将权重同步分桶目标调为 256 MiB，为 FSDP 的完整张量收集预留显存。单个不可拆分的大张量仍可能超过分桶目标。
+A3 训练会启用 `SGLANG_NPU_KEEP_KV_RESIDENT=1`。在使用 MemFabric SDMA 的环境中，注销后立即解除 KV 的物理映射可能触发 `aclrtUnmapMem` 失败。该配置从分配时就将 KV 与可卸载的权重分开。训练期间 KV 缓冲区仍占显存，调度器照常清空缓存并注销和重新注册通信缓冲区，权重继续按阶段卸载和恢复。该选项不会跨步骤复用已生成的 KV。保留 KV 时，动态 PD 冒烟训练将每个实例的 token 容量上限设为 4096，覆盖 8 个并发会话各 320 个 token 及分页开销。TP2 另外将权重同步分桶目标调为 256 MiB，为 FSDP 的完整张量收集预留显存。单个不可拆分的大张量仍可能超过分桶目标。A3 四实例训练开启 `qwen4_flattened_ipc`，用 SGLang 的 `flattened_bucket` 把同一桶中的多个张量打包，每个 TP 进程只打开本地对应的句柄。单张量桶无需额外拷贝。
 
 检查运行目录里的 `verification.json`。三步需完成 96 条输出，每步覆盖全部合法 P/D 配对，所有实例都确认 v0 到 v3，R3 训练与评估记录齐全，轨迹滞后为 0。缺少关键日志时即使容器正常退出，启动器也会返回失败。若守护程序主动让出资源，则只写入 `yielded`。
 
@@ -123,7 +123,7 @@ Uni-Agent 维护任务、Gateway、训练入口和端到端验收。[sources.loc
 
 | 工作目录 | 锁定提交 | 维护范围 |
 | --- | --- | --- |
-| `../verl-qwen4` | [zpl1n/verl · 8fcdb483](https://github.com/zpl1n/verl/commit/59d7249716a251897943fe70b048249c9ab69688) | 基于 [verl #9338](https://github.com/verl-project/verl/pull/9338) 的 NPU PD 调度、按版本切换角色、R3、权重同步和 MoE 统计 |
+| `../verl-qwen4` | [zpl1n/verl · 8fcdb483](https://github.com/zpl1n/verl/commit/8a507937184a99dd0b63c513a71f5f4168d3d469) | 基于 [verl #9338](https://github.com/verl-project/verl/pull/9338) 的 NPU PD 调度、按版本切换角色、R3、权重同步和 MoE 统计 |
 | `../sglang` | [zpl1n/sglang · c7fd3829](https://github.com/zpl1n/sglang/commit/b890b57661b69376ccde0e7a33dba5090be43535) | Ascend GDN 分块缓冲区沿用循环状态的精度，另保留切换到 Decode 时显式关闭计算图的设置 |
 
 从 Uni-Agent 根目录执行下列命令，在空的同级目录中准备依赖。已有本地修改的工作树应先保存改动。vLLM 对照可省略 SGLang。训练使用独立的 `verl-qwen4`，仓库原有的 `verl` 子模块继续用于兼容性回归。
@@ -131,7 +131,7 @@ Uni-Agent 维护任务、Gateway、训练入口和端到端验收。[sources.loc
 ```bash
 branch=publish/qwen4-ascend-rl-pd
 git clone --branch "$branch" --single-branch https://github.com/zpl1n/verl.git ../verl-qwen4
-git -C ../verl-qwen4 checkout --detach 59d7249716a251897943fe70b048249c9ab69688
+git -C ../verl-qwen4 checkout --detach 8a507937184a99dd0b63c513a71f5f4168d3d469
 git -C ../verl-qwen4 submodule update --init recipe
 
 git clone --branch "$branch" --single-branch https://github.com/zpl1n/sglang.git ../sglang
@@ -198,12 +198,12 @@ python3 examples/qwen4_rl/launch.py --run --backend sglang \
 
 1. `uni_agent/gateway/session/codec.py::MessageCodec` 与 [Qwen4ContinuousTokenBuilder](../../uni_agent/gateway/session/qwen4.py) 按原始 token ID 处理思考段、控制符和工具参数。增量拼接保留已采样 ID、工具 call ID 和并行结果顺序。显式选择 `multi_turn.format=qwen4`。
 2. `uni_agent/framework/entry.py::build_agent_framework` 读取 HF 配置。`framework.py::_align_qwen4_routed_experts` 在写入 TransferQueue 前校验 Qwen4 R3 训练样本的整数类型、层数、top-k 和时间维度。最后一个 token 尚未预测下一个 token 时补 `-1`。全掩码样本没有路由时也保留该列，防止批量合并丢失有效路由。
-3. [权重刷新](https://github.com/zpl1n/verl/blob/59d7249716a251897943fe70b048249c9ab69688/verl/workers/rollout/sglang/sglang_rollout.py) 在 `sglang_rollout.py::ServerAdapter._update_qwen4_ipc` 避开进程外 HTTP 客户端缺少的 `Engine.serialize_tensors_per_rank` 及服务端 `get_parallel()` 上下文。每个 TP 组聚合句柄，等待 HTTP 确认并同步错误，刷新完成才发布版本。只覆盖非量化、无 LoRA/MTP、PP1、DP1、等宽 TP 的 NPU Qwen4 全量更新。已验证双端版本刷新，故障恢复还需单独测试。两个版本发布 RPC 不具备原子回滚能力。
-4. [服务暂停与恢复](https://github.com/zpl1n/verl/blob/59d7249716a251897943fe70b048249c9ab69688/verl/workers/rollout/sglang/sglang_pd_replica.py) 在 `SGLangPDReplica.abort_all_requests` 先停 P，再停所有 D。`resume_generation` 等 D 全部恢复才开放 P，暂停失败需重新暂停。
-5. [R3 路由拼接](https://github.com/zpl1n/verl/blob/59d7249716a251897943fe70b048249c9ab69688/verl/workers/rollout/sglang/utils/pd_routes.py) 在 `SGLangHttpServer._generate_disaggregated` 等待放行，`generate` 返回 P 的专家 ID。`join_pd_outputs` 校验派发和两端版本，按 `prompt_len + output_len - 1` 拼接。**首个生成 token 和它的 logprob 已在 D 返回值中**，只需补回 P 路由，重复拼接 token 会破坏训练对齐。
-6. [NPU 拓扑](https://github.com/zpl1n/verl/blob/59d7249716a251897943fe70b048249c9ab69688/verl/workers/rollout/sglang/sglang_pd_replica.py) 为显式开启的 Qwen4 NPU PD 启动分配两组物理卡，检查节点、TP/DP/PP、网络和设备序号。Ray 回调线程的当前设备可能默认为 0，不能据此判断训练进程的设备。
-7. [回放日志](https://github.com/zpl1n/verl/blob/59d7249716a251897943fe70b048249c9ab69688/verl/workers/engine/fsdp/fsdp_turbo_impl.py) 记录 FSDP-Turbo 每次切换 eval/train 后首个 packed 输入的路由形状。[Ray 初始化](https://github.com/zpl1n/verl/blob/59d7249716a251897943fe70b048249c9ab69688/verl/trainer/main_ppo.py) 在 `ray.init` 前解析 `oc.env`，把实际模块路径、跟踪开关和 PD 网络变量传给 worker。
-8. [MoE 统计](https://github.com/zpl1n/verl/blob/59d7249716a251897943fe70b048249c9ab69688/verl/trainer/ppo/metric_utils.py) 按每条提示词的实际长度提取 V1 右补齐批次的响应路由，跳过末尾未送回模型的 token。有效位置的非法专家编号仍会触发告警。此改动仅影响指标计算。
+3. [权重刷新](https://github.com/zpl1n/verl/blob/8a507937184a99dd0b63c513a71f5f4168d3d469/verl/workers/rollout/sglang/sglang_rollout.py) 在 `sglang_rollout.py::ServerAdapter._update_qwen4_ipc` 避开进程外 HTTP 客户端缺少的 `Engine.serialize_tensors_per_rank` 及服务端 `get_parallel()` 上下文。每个 TP 组聚合句柄，等待 HTTP 确认并同步错误，刷新完成才发布版本。只覆盖非量化、无 LoRA/MTP、PP1、DP1、等宽 TP 的 NPU Qwen4 全量更新。已验证双端版本刷新，故障恢复还需单独测试。两个版本发布 RPC 不具备原子回滚能力。
+4. [服务暂停与恢复](https://github.com/zpl1n/verl/blob/8a507937184a99dd0b63c513a71f5f4168d3d469/verl/workers/rollout/sglang/sglang_pd_replica.py) 在 `SGLangPDReplica.abort_all_requests` 先停 P，再停所有 D。`resume_generation` 等 D 全部恢复才开放 P，暂停失败需重新暂停。
+5. [R3 路由拼接](https://github.com/zpl1n/verl/blob/8a507937184a99dd0b63c513a71f5f4168d3d469/verl/workers/rollout/sglang/utils/pd_routes.py) 在 `SGLangHttpServer._generate_disaggregated` 等待放行，`generate` 返回 P 的专家 ID。`join_pd_outputs` 校验派发和两端版本，按 `prompt_len + output_len - 1` 拼接。**首个生成 token 和它的 logprob 已在 D 返回值中**，只需补回 P 路由，重复拼接 token 会破坏训练对齐。
+6. [NPU 拓扑](https://github.com/zpl1n/verl/blob/8a507937184a99dd0b63c513a71f5f4168d3d469/verl/workers/rollout/sglang/sglang_pd_replica.py) 为显式开启的 Qwen4 NPU PD 启动分配两组物理卡，检查节点、TP/DP/PP、网络和设备序号。Ray 回调线程的当前设备可能默认为 0，不能据此判断训练进程的设备。
+7. [回放日志](https://github.com/zpl1n/verl/blob/8a507937184a99dd0b63c513a71f5f4168d3d469/verl/workers/engine/fsdp/fsdp_turbo_impl.py) 记录 FSDP-Turbo 每次切换 eval/train 后首个 packed 输入的路由形状。[Ray 初始化](https://github.com/zpl1n/verl/blob/8a507937184a99dd0b63c513a71f5f4168d3d469/verl/trainer/main_ppo.py) 在 `ray.init` 前解析 `oc.env`，把实际模块路径、跟踪开关和 PD 网络变量传给 worker。
+8. [MoE 统计](https://github.com/zpl1n/verl/blob/8a507937184a99dd0b63c513a71f5f4168d3d469/verl/trainer/ppo/metric_utils.py) 按每条提示词的实际长度提取 V1 右补齐批次的响应路由，跳过末尾未送回模型的 token。有效位置的非法专家编号仍会触发告警。此改动仅影响指标计算。
 
 ## SGLang PD 与两代 NPU 的缺口
 
