@@ -286,3 +286,35 @@ def test_switch_rejection_fails_closed(monkeypatch, tmp_path):
         pd.switch_roles(children, services, {"p": "decode", "d": "prefill"}, tmp_path, 1, 120)
     assert all(call.args[2] is True for call in request.call_args_list)
     assert services["p"]["role"] == "prefill"
+
+
+def test_reference_retry_revalidates_cached_evidence(monkeypatch, tmp_path):
+    monkeypatch.setenv("UA_PD_REFERENCE_DIR", str(tmp_path))
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "model.bin"}}))
+    (model / "model.bin").write_bytes(b"data")
+    (model / "config.json").write_text("{}")
+    args = SimpleNamespace(tokens=[1], switch_mode="swap", model=model)
+    command = ["--served-model-name", "attempt-1", "--tp-size", "4"]
+    service = {"cmd": command}
+    cache = pd.reference_path(args, [3], service)
+    command[1] = "attempt-2"
+    assert pd.reference_path(args, [3], service) == cache
+    assert pd.reference_path(args, [4], service) != cache
+    command[-1] = "2"
+    assert pd.reference_path(args, [3], service) != cache
+    command[-1] = "4"
+    output = {"meta_info": {"output_token_logprobs": [[-0.1, 7, None]], "finish_reason": {"type": "length"},
+                            "routed_experts": base64.b64encode(b"abcd").decode()}}
+    cache.write_text(json.dumps({1: output}))
+    text = {"num_hidden_layers": 1, "num_experts_per_tok": 1}
+    assert pd.reference_outputs(args, [3], text, {"reference": service}, tmp_path) == {1: output}
+    output["meta_info"]["routed_experts"] = ""
+    cache.write_text(json.dumps({1: output}))
+    with pytest.raises(ValueError, match="expert rows"):
+        pd.reference_outputs(args, [3], text, {"reference": service}, tmp_path)
+    (model / "model.bin").write_bytes(b"new checkpoint")
+    assert pd.reference_path(args, [3], service) != cache
+    args.switch_mode = None
+    assert pd.reference_path(args, [3], service) is None

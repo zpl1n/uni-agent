@@ -93,6 +93,25 @@ def owned_container(cidfile, name):
     return cid
 
 
+def process_snapshot(cid, previous):
+    """Recheck only exited PIDs already verified inside this exact container."""
+    active = sample()
+    if active is None:
+        return None, set()
+    ours = {int(pid) for pid in query("docker", "top", cid, "-eo", "pid").split()[1:]}
+    other = foreign_pids(active, ours)
+    # A reference server may exit between npu-smi and docker top. Never
+    # discount a live PID, an unknown PID, or a failed telemetry query.
+    if other and other <= previous and all(not Path(f"/proc/{pid}").exists() for pid in other):
+        note("Rechecking exited workers from the previous container snapshot")
+        active = sample()
+        if active is None:
+            return None, set()
+        ours = {int(pid) for pid in query("docker", "top", cid, "-eo", "pid").split()[1:]}
+        other = foreign_pids(active, ours)
+    return other, ours
+
+
 def run_guarded(cmd, log, deadline, interval=8):
     """Return (exit status, yielded). Never signal a host PID, a container name or a PID group."""
     name = cmd[cmd.index("--name") + 1]
@@ -104,16 +123,18 @@ def run_guarded(cmd, log, deadline, interval=8):
         job = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
         yielded = False
         cid = None
+        previous = set()
         try:
             while job.poll() is None:
                 try:
                     cid = owned_container(cidfile, name)
                     if cid:
-                        active = sample()
-                        ours = {int(pid) for pid in query("docker", "top", cid, "-eo", "pid").split()[1:]}
-                        other = foreign_pids(active, ours) if active is not None else None
+                        other, previous = process_snapshot(cid, previous)
                         if other is None or other or time.time() >= deadline:
-                            note(f"Yielding own container {cid} due to external workload, telemetry loss or deadline")
+                            reason = "telemetry unavailable" if other is None else (
+                                f"{len(other)} external processes" if other else "deadline"
+                            )
+                            note(f"Yielding own container {cid} due to {reason}")
                             yielded = True
                             break
                 except subprocess.CalledProcessError:

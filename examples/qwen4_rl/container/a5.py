@@ -76,6 +76,8 @@ def docker_command(args, result):
         "-v",
         "/etc/ascend_install.info:/etc/ascend_install.info:ro",
     ]
+    if args.stage in {"pd-swap", "pd-rebalance"} and getattr(args, "reference_dir", None):
+        cmd += ["-v", f"{args.reference_dir}:/pd-reference", "-e", "UA_PD_REFERENCE_DIR=/pd-reference"]
     if live:
         cmd += [
             "--cap-add",
@@ -141,7 +143,9 @@ def watch_stage(args):
     deadline = args.watch_until.timestamp()
     parent = args.workspace / "artifacts"
     parent.mkdir(exist_ok=True)
-    with (parent / ".a5-watch.lock").open("a") as lock:
+    with (parent / ".a5-watch.lock").open("a") as lock, tempfile.TemporaryDirectory(prefix="ua-ref-") as cache:
+        # Only retry attempts within this watcher can share a reference.
+        args.reference_dir = cache
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         while True:
             watch.wait_idle(deadline)

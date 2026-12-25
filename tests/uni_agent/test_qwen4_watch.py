@@ -1,5 +1,7 @@
 """Check shared A5 job admission and PID ownership without touching a device."""
 
+from unittest.mock import Mock
+
 import pytest
 
 from examples.qwen4_rl.container import watch
@@ -60,3 +62,23 @@ def test_only_known_container_pids_are_ours():
     assert watch.foreign_pids(active, set()) == active
     assert watch.foreign_pids(active, {5001, 555555}) == {5004, 5003}
     assert watch.foreign_pids(active, active) == set()
+
+
+@pytest.mark.parametrize("second,expected", [(set(), set()), ({123}, {123}), ({999}, {999}), (None, None)])
+def test_recheck_only_previously_owned_exited_process(monkeypatch, second, expected):
+    monkeypatch.setattr(watch, "sample", Mock(side_effect=[{123}, second]))
+    monkeypatch.setattr(watch, "query", Mock(return_value="PID\n111"))
+    monkeypatch.setattr(watch.Path, "exists", lambda path: False)
+    other, _ = watch.process_snapshot("owned", {123, 111})
+    assert other == expected
+    assert watch.sample.call_count == 2
+
+
+@pytest.mark.parametrize("previous,alive", [(set(), False), ({123}, True)])
+def test_live_or_unrecognized_pid_yields_immediately(monkeypatch, previous, alive):
+    monkeypatch.setattr(watch, "sample", Mock(return_value={123}))
+    monkeypatch.setattr(watch, "query", Mock(return_value="PID\n111"))
+    monkeypatch.setattr(watch.Path, "exists", lambda path: alive)
+    other, _ = watch.process_snapshot("owned", previous)
+    assert other == {123}
+    assert watch.sample.call_count == 1

@@ -1,6 +1,7 @@
 """Compare SGLang reference, static PD and in-process PD role switches on Ascend 950DT."""
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import math
@@ -305,6 +306,57 @@ def verify_topology(args, children, services, directory, ids, text, references, 
                     raise ValueError("PD logprob difference exceeds --max-logprob-diff")
 
 
+def reference_path(args, ids, service):
+    """Key a private retry cache by the exact prompt, launch options, pins and checkpoint metadata."""
+    directory = os.environ.get("UA_PD_REFERENCE_DIR")
+    if not directory or not args.switch_mode:
+        return None
+    model = args.model
+    index = model / "model.safetensors.index.json"
+    shards = set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values())
+    files = []
+    for name in sorted(shards):
+        stat = (model / name).stat()
+        files.append((name, stat.st_size, stat.st_mtime_ns, stat.st_ino))
+    cmd = list(service["cmd"])
+    cmd[cmd.index("--served-model-name") + 1] = "<attempt>"
+    key = hashlib.sha256(json.dumps([cmd, ids, args.tokens, files]).encode())
+    for path in (model / "config.json", index, Path(__file__).with_name("sources.lock.json"), Path(__file__)):
+        key.update(path.read_bytes())
+    return Path(directory) / (key.hexdigest() + ".json")
+
+
+def reference_outputs(args, ids, text, services, directory):
+    service = services["reference"]
+    cache = reference_path(args, ids, service)
+    row_bytes = 4 * text["num_hidden_layers"] * text["num_experts_per_tok"]
+
+    def validate(output, tokens):
+        probe_pd.sampled(output, tokens, "reference")
+        probe_pd.routes(output, len(ids) + tokens - 1, row_bytes, "reference")
+
+    if cache is not None and cache.is_file():
+        cached = json.loads(cache.read_text(encoding="utf-8"))
+        for tokens in args.tokens:
+            validate(cached[str(tokens)], tokens)
+        print(f"Reusing verified reference from this watcher: {cache.name}", flush=True)
+        return {tokens: cached[str(tokens)] for tokens in args.tokens}
+
+    references = {}
+    with running(services, ("reference",), directory, args.startup_timeout) as children:
+        for tokens in args.tokens:
+            check_alive(children)
+            output = probe_pd.generate(service["url"], probe_pd.payload_for(ids, tokens), args.timeout)
+            validate(output, tokens)
+            references[tokens] = output
+            print(f"reference verified, generated_tokens={tokens}", flush=True)
+        if cache is not None:
+            partial = cache.with_suffix(".partial")
+            partial.write_text(json.dumps(references), encoding="utf-8")
+            partial.replace(cache)
+    return references
+
+
 def run(args):
     ids, text = inputs(args)
     args.log_dir.mkdir(parents=True, exist_ok=True)
@@ -312,16 +364,7 @@ def run(args):
     print(f"Run directory: {directory}", flush=True)
     services = plan(args, directory)
     (directory / "services.json").write_text(json.dumps(services, indent=2), encoding="utf-8")
-    references = {}
-    with running(services, ("reference",), directory, args.startup_timeout) as children:
-        for tokens in args.tokens:
-            check_alive(children)
-            output = probe_pd.generate(services["reference"]["url"], probe_pd.payload_for(ids, tokens), args.timeout)
-            probe_pd.sampled(output, tokens, "reference")
-            row_bytes = 4 * text["num_hidden_layers"] * text["num_experts_per_tok"]
-            probe_pd.routes(output, len(ids) + tokens - 1, row_bytes, "reference")
-            references[tokens] = output
-            print(f"reference verified, generated_tokens={tokens}", flush=True)
+    references = reference_outputs(args, ids, text, services, directory)
     if args.reference_only:
         return
     (directory / "tent.json").write_text(json.dumps(tent_config(args.rpc_host), indent=2), encoding="utf-8")
