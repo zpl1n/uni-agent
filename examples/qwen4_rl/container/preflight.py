@@ -94,6 +94,28 @@ def check_devices(npu):
     return names
 
 
+def check_a3_training_ops():
+    """Resolve the AscendC and Triton calls used by the Qwen4 training path."""
+    required = {
+        "fla_npu.ops.ascendc": (
+            "causal_conv1d", "causal_conv1d_bwd", "chunk_gated_delta_rule_fwd", "chunk_gated_delta_rule_bwd",
+        ),
+        "mindspeed_ops.api.triton.utils": ("autocast_custom_bwd", "autocast_custom_fwd", "input_guard"),
+        "mindspeed_ops.api.triton.l2norm": ("l2norm_fwd", "l2norm_bwd"),
+    }
+    for name, symbols in required.items():
+        try:
+            module = importlib.import_module(name)
+        except ImportError as exc:
+            raise RuntimeError(f"A3 Qwen4 training requires {name}. Check the FLA NPU and MindSpeed-Ops wheels.") from exc
+        missing = [symbol for symbol in symbols if not callable(getattr(module, symbol, None))]
+        if missing:
+            raise RuntimeError(f"Missing training operators from {name}: {', '.join(missing)}")
+    # The Python wrappers defer opening the native library until the first call.
+    importlib.import_module("fla_npu.ops.ascendc._stable").load()
+    return required
+
+
 def check_imports(backend, devices):
     modules = [
         "torch",
@@ -153,6 +175,8 @@ def main():
     }
     if args.kernel:
         report["kernel"] = check_kernel(args.devices, args.kernel_arch)
+        if args.devices and args.kernel_arch == "2201":
+            report["training_ops"] = check_a3_training_ops()
     report["imports"] = check_imports(args.backend, args.devices)
     if args.devices and args.kernel and args.kernel_arch == "2201":
         if not all("910" in name for name in report["imports"]["devices"]):

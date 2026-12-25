@@ -102,6 +102,8 @@ A3 的 CGDR 算子要求 BF16 循环状态。启动器对本轮的所有实例�
 
 训练需要工作区下的 `uni-agent`、`verl-qwen4`、`sglang` 和 `FSDPTurbo` 四个完整源码目录，分别只读挂载。按 `sources.lock.json` 检查 verl 和 SGLang 的 Git 版本。训练镜像还需具备 Ray、Hydra、TransferQueue 和 FSDP-Turbo 的 Python 依赖。可以通过同一个 `--wheels` 目录离线提供。启动前会按 2201 清单检查原生算子、厂商库和 Python 入口。
 
+训练配方默认要求 AscendC 因果卷积和 GDN。离线 wheel 目录还要包含与设备匹配的 [FLA NPU](https://github.com/flashserve/flash-linear-attention-npu) 和带 Triton 接口的 [MindSpeed-Ops](https://gitcode.com/Ascend/MindSpeed-Ops/tree/5e9ab7ccce967a1c0d93d3ed8b382e88857184a2)。A3 环境已用 `flash-linear-attention-npu-a3==26.9.1` 和上述 MindSpeed-Ops 源码构建的 Python wheel 完成接口加载检查。预检会加载 FLA 原生库，并检查前后向接口。完整训练还需通过以下实卡验收。
+
 ```bash
 python3 examples/qwen4_rl/container/a3.py pd-train-rebalance \
   --workspace "$WORKSPACE" --model "$MODEL" --image "$IMAGE" \

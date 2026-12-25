@@ -160,6 +160,26 @@ def test_operator_architectures_have_distinct_vendor_sets(tmp_path):
         preflight.check_manifest(tmp_path, "2201")
 
 
+def test_a3_training_checks_ascendc_and_triton_before_ray(monkeypatch):
+    from unittest.mock import Mock
+
+    from examples.qwen4_rl.container import preflight
+
+    operators = Mock()
+    loader = Mock(return_value=operators)
+    monkeypatch.setattr(preflight, "importlib", SimpleNamespace(import_module=loader))
+    report = preflight.check_a3_training_ops()
+    assert "causal_conv1d_bwd" in report["fla_npu.ops.ascendc"]
+    assert "l2norm_bwd" in report["mindspeed_ops.api.triton.l2norm"]
+    operators.load.assert_called_once_with()
+    operators.chunk_gated_delta_rule_fwd = None
+    with pytest.raises(RuntimeError, match="chunk_gated_delta_rule_fwd"):
+        preflight.check_a3_training_ops()
+    loader.side_effect = ImportError("missing package")
+    with pytest.raises(RuntimeError, match="FLA NPU"):
+        preflight.check_a3_training_ops()
+
+
 def test_training_requires_evidence_even_on_success(tmp_path):
     (tmp_path / "console.log").touch()
     assert a3.finish(tmp_path, "pd-train-rebalance", 3, 0, False) == 1
