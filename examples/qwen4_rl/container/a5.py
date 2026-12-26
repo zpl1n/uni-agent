@@ -17,7 +17,9 @@ else:
     import watch
     from verify import verify
 
-TRAIN_STAGES = {"sglang", "vllm", "pd-train", "pd-train-swap", "pd-train-rebalance"}
+TRAIN_STAGES = {
+    "sglang", "vllm", "pd-train", "pd-train-swap", "pd-train-rebalance", "pd-train-cycle", "pd-train-static",
+}
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parents[3]
 TAG = "uni-agent-qwen4"
@@ -109,6 +111,7 @@ def main():
         choices=(
             "check-vllm", "check-sglang", "check-kernel", "vllm", "sglang", "pd-service",
             "pd-swap", "pd-rebalance", "pd-train", "pd-train-swap", "pd-train-rebalance",
+            "pd-train-cycle", "pd-train-static",
         ),
     )
     parser.add_argument("--model", type=Path, required=True)
@@ -120,7 +123,7 @@ def main():
     )
     parser.add_argument("--image", required=True, help="trusted image with a Bash entrypoint and backend dependencies")
     args = parser.parse_args()
-    if args.stage.startswith("pd-train-") and args.steps < 2:
+    if args.stage in {"pd-train-swap", "pd-train-rebalance"} and args.steps < 2:
         parser.error("Switching requires at least two training steps")
     if args.steps < 1 or (args.steps != 2 and args.stage not in TRAIN_STAGES):
         parser.error("--steps must be positive and applies only to training stages")
@@ -168,6 +171,7 @@ def run_once(args, deadline=None):
     cmd = docker_command(args, result)
     print(result, flush=True)
     (result / "command.json").write_text(json.dumps(cmd, indent=2))
+    started = time.monotonic()
     with (result / "console.log").open("w") as log:
         if deadline is None:
             job = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT)
@@ -175,13 +179,24 @@ def run_once(args, deadline=None):
             status, yielded = watch.run_guarded(cmd, log, deadline)
             if yielded:
                 (result / "yielded").write_text(f"{status}\n")
-                return False
+                # A guard can observe disappearing PIDs during teardown. Only accept
+                # a clean return with the final trainer marker AND full per-ID evidence.
+                if args.stage not in {"pd-train-cycle", "pd-train-static"} or status != 0:
+                    return False
+                log.flush()
+                with (result / "console.log").open(encoding="utf-8", errors="replace") as source:
+                    if not any("Final validation metrics:" in line for line in source):
+                        return False
             job = subprocess.CompletedProcess(cmd, status)
+    elapsed = time.monotonic() - started
     (result / "job-exit-code").write_text(str(job.returncode) + "\n")
     issues = []
     if live and args.stage in TRAIN_STAGES:
         summary = verify(result / "console.log", args.stage, args.steps)
         issues = summary["issues"]
+        if "pdt" in summary:
+            summary["container_wall_s"] = elapsed
+            summary["guard_yielded"] = (result / "yielded").is_file()
         if job.returncode:
             issues.append(f"Container exited with code {job.returncode}")
         (result / "verification.json").write_text(json.dumps(summary, indent=2))

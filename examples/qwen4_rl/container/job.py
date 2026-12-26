@@ -35,7 +35,7 @@ def run_preflight(backend, options):
 def main(stage, steps=2, *, kernel_arch="3510"):
     if steps < 1:
         raise ValueError("Expected a positive number of training steps")
-    training = {"pd-train", "pd-train-swap", "pd-train-rebalance"}
+    training = {"pd-train", "pd-train-swap", "pd-train-rebalance", "pd-train-cycle", "pd-train-static"}
     if stage not in {
         "check-vllm", "check-sglang", "check-kernel", "vllm", "sglang", "pd-service", "pd-swap", "pd-rebalance", *training
     }:

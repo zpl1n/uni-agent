@@ -77,7 +77,9 @@ def check_sources(workspace, *, report_status=True, backend="sglang"):
 def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None):
     rollout = "actor_rollout_ref.rollout"
     framework = f"++{rollout}.custom.agent_framework"
+    pdt = pd_switch in ("cycle", "static")
     runner = f"{framework}.agent_runners.task"
+    adapter = "examples.qwen4_rl.pdt.PDTAdapter" if pdt else "uni_agent.framework.entry.AgentFrameworkRolloutAdapter"
     runner_module = "examples.qwen4_rl.smoke" if smoke else "uni_agent.framework.task_runner"
     args = [
         "trainer.v1.trainer_mode=sync",
@@ -89,7 +91,7 @@ def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None):
         "algorithm.rollout_correction.bypass_mode=False",
         f"{rollout}.multi_turn.enable=True",
         f"++{rollout}.multi_turn.format=qwen4",
-        f"++{rollout}.agent.agent_loop_manager_class=uni_agent.framework.entry.AgentFrameworkRolloutAdapter",
+        f"++{rollout}.agent.agent_loop_manager_class={adapter}",
         f"{framework}.gateway_count=1",
         f"{framework}.allowed_request_sampling_param_keys=[temperature,top_p,top_k]",
         f"{runner}.runner_fqn={runner_module}.run_task",
@@ -127,9 +129,16 @@ def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None):
             f"++{rollout}.custom.qwen4_npu_pd=True",
             f"{rollout}.disaggregation.enabled=True",
             f"{rollout}.disaggregation.prefill_replicas=1",
-            f"{rollout}.disaggregation.decode_replicas={3 if pd_switch == 'rebalance' else 1}",
+            f"{rollout}.disaggregation.decode_replicas={3 if pdt or pd_switch == 'rebalance' else 1}",
             f"{rollout}.disaggregation.transfer_backend=mooncake",
         ]
+        if pdt:
+            args += [
+                f"++{rollout}.custom.qwen4_pdt_mode={pd_switch}",
+                f"{framework}.framework_class_fqn=examples.qwen4_rl.pdt.PDTFramework",
+                f"{rollout}.free_cache_engine=True",
+                "actor_rollout_ref.actor.ppo_epochs=1",
+            ]
         if pd_switch:
             args += [
                 f"++{rollout}.custom.qwen4_pd_switch_interval=1",
@@ -171,13 +180,13 @@ def main():
     parser.add_argument("--val", type=Path, help="agent validation parquet")
     parser.add_argument("--pd", action="store_true", help="experimental 1P4 + 1D4 on eight dedicated Ascend devices")
     parser.add_argument(
-        "--pd-switch", choices=("swap", "rebalance"),
-        help="alternate roles after weight updates (swap TP4 or rebalance 1P3D/2P2D TP2)",
+        "--pd-switch", choices=("swap", "rebalance", "cycle", "static"),
+        help="swap/rebalance across versions, or cycle/static within one TP2 training round",
     )
     args = parser.parse_args()
     if args.pd_switch and (not args.pd or args.backend != "sglang" or not args.smoke_dir):
         parser.error("--pd-switch requires --pd, --backend sglang and a synchronous --smoke-dir")
-    if args.pd_switch and args.steps == 1:
+    if args.pd_switch in ("swap", "rebalance") and args.steps == 1:
         parser.error("--pd-switch requires at least two steps")
     if args.steps is not None and args.steps < 1:
         parser.error("--steps must be positive")
@@ -234,7 +243,9 @@ def main():
         env.update({key: os.getenv(key, value) for key, value in PD_ENV.items()})
         if os.getenv("MC_TENT_CONF"):
             env["MC_TENT_CONF"] = str(Path(os.environ["MC_TENT_CONF"]).resolve())
-        tp = "2" if args.pd_switch == "rebalance" else "4"
+        tp = "2" if args.pd_switch in ("rebalance", "cycle", "static") else "4"
+        if tp == "2":
+            env["ROLLOUT_GPU_MEM_UTIL"] = os.getenv("ROLLOUT_GPU_MEM_UTIL", "0.70")
         env.update(NNODES="1", NDEVICES_PER_NODE="8", GEN_TP=tp, ASCEND_RT_VISIBLE_DEVICES=PD_DEVICES)
     for key, value in [("HF_MODEL_PATH", args.model), ("train_path", args.train), ("test_path", args.val)]:
         if value is None and execute:

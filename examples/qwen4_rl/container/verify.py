@@ -4,6 +4,11 @@ import math
 import re
 from collections import Counter
 
+if __package__:
+    from .pdt_report import PDT_STAGES, RoundReport
+else:
+    from pdt_report import PDT_STAGES, RoundReport
+
 TRACE = re.compile(r"UA_QWEN4_TRACE event=(ipc|r3|pd_pair) (.*)")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 SMOKE_BATCH = {
@@ -42,9 +47,12 @@ def verify(log, stage, expected_steps=2, *, weight_ipc="device"):
     transports = set()
     batches = []
     issues = []
+    pdt = RoundReport(stage, expected_steps, issues) if stage in PDT_STAGES else None
     with log.open(encoding="utf-8", errors="replace") as source:
         for raw in source:
             line = ANSI.sub("", raw)
+            if pdt and "UA_QWEN4_TRACE event=" in line:
+                pdt.observe(line)
             if "generate_sequences summary:" in line:
                 summary = line.split("generate_sequences summary:", 1)[1].partition("failure_reasons=")[0]
                 batch = {k: int(v) for k, v in re.findall(r"\b(num_\w+)=(\d+)(?=\s|$)", summary)}
@@ -89,6 +97,8 @@ def verify(log, stage, expected_steps=2, *, weight_ipc="device"):
             for bound in ("min", "max"):
                 expected[f"training/off_policy/{stat}/{bound}"] = target
         positive = ["timing_s/update_actor", "timing_s/update_weights", "rollout/moe/routed_expert_assignments"]
+        if pdt:
+            positive.extend(["timing_s/step", "timing_s/gen", "perf/total_num_tokens", "response_length/mean"])
         finite = ["actor/grad_norm", "actor/loss" if "actor/loss" in fields else "actor/pg_loss"]
         finite.extend(key for key in ("critic/rewards/mean", "timing_s/step", "timing_s/gen") if key in fields)
         kept[step] = {}
@@ -108,16 +118,17 @@ def verify(log, stage, expected_steps=2, *, weight_ipc="device"):
         if phases[phase] != expected_steps:
             issues.append(f"Expected {expected_steps} R3 {phase} input traces, saw {phases[phase]}")
     replicas = {"sglang": [("combined", 0), ("combined", 1)], "pd-train": [("prefill", 0), ("decode", 0)]}
-    if stage in {"pd-train-swap", "pd-train-rebalance"}:
+    if pdt or stage in {"pd-train-swap", "pd-train-rebalance"}:
         if transports != {weight_ipc}:
             issues.append(f"Expected weight IPC {weight_ipc}, saw {sorted(transports)}")
         size = 2 if stage == "pd-train-swap" else 4
         expected_slots = {(slot, version) for slot in range(size) for version in range(expected_steps + 1)}
         if slots != expected_slots:
             issues.append(f"Missing or unexpected IPC slot versions: {sorted(expected_slots ^ slots)}")
-        if expected_steps < 2 or {key[0] for key in pairs} != set(range(expected_steps)):
+        if (not pdt and expected_steps < 2) or {key[0] for key in pairs} != set(range(expected_steps)):
             issues.append("Missing or unexpected PD routing versions")
-        for version in range(expected_steps):
+        # PDT has multiple layouts per version, checked by RoundReport.
+        for version in range(expected_steps if not pdt else 0):
             prefill = {0}
             if version % 2:
                 prefill = {1} if size == 2 else {0, 3}
@@ -131,6 +142,7 @@ def verify(log, stage, expected_steps=2, *, weight_ipc="device"):
             if (role, replica, version) not in published:
                 issues.append(f"No successful publication for {role} replica {replica} v{version}")
     return {
+        **({"pdt": pdt.finish(kept)} if pdt else {}),
         "expected_steps": expected_steps,
         "zero_gradient_steps": [i for i, s in kept.items() if s.get("actor/grad_norm") == 0],
         "steps": kept,

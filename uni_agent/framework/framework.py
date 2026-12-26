@@ -1412,7 +1412,7 @@ class GatewayAgentFramework(AgentFramework):
         sample_fields: dict[str, object],
         global_steps: int | None,
         partition_id: str,
-    ) -> None:
+    ) -> list[str]:
         keys = []
         fields = []
         tags = []
@@ -1434,6 +1434,7 @@ class GatewayAgentFramework(AgentFramework):
             tags=tags,
             partition_id=partition_id,
         )
+        return keys
 
     def _trajectory_to_tq_field_and_tag(
         self,
