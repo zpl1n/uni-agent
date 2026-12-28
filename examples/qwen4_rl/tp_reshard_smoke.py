@@ -28,6 +28,15 @@ STAGES = {
 TOKENS = 4
 
 
+def visible_devices():
+    # Four sequential engines only address devices 0..3. Preserve the exact
+    # container mask instead of expanding a four-card allocation to eight.
+    mask = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", pd_service.DEVICES)
+    if mask not in ("0,1,2,3", pd_service.DEVICES):
+        raise ValueError("Use four or eight visible Ascend devices in physical rank order")
+    return mask
+
+
 def reference_args(args, directory, tp, base):
     # Reuse the exact Qwen4 reference loader and NPU settings without starting HTTP.
     options = argparse.Namespace(
@@ -40,6 +49,7 @@ def reference_args(args, directory, tp, base):
         mem_fraction_static=0.70 if tp == 2 else 0.50,
     )
     reference = pd_service.plan(options, directory)["reference"]
+    reference["env"]["ASCEND_RT_VISIBLE_DEVICES"] = visible_devices()
     cmd = reference["cmd"]
     argv = cmd[cmd.index("--model-path") :]
     argv[argv.index("--base-gpu-id") + 1] = str(base)
@@ -125,8 +135,9 @@ def check_stages(stages):
 
 
 def run(args):
-    if os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != pd_service.DEVICES:
-        raise ValueError(f"Use the dedicated container with ASCEND_RT_VISIBLE_DEVICES={pd_service.DEVICES}")
+    if not os.getenv("ASCEND_RT_VISIBLE_DEVICES"):
+        raise ValueError("A dedicated Ascend container must declare ASCEND_RT_VISIBLE_DEVICES")
+    visible_devices()
     if not (args.sglang_root / "python/sglang/srt/entrypoints/engine.py").is_file():
         raise ValueError("Missing SGLang checkout. Pass --sglang-root.")
     config = json.loads((args.model_path / "config.json").read_text(encoding="utf-8"))

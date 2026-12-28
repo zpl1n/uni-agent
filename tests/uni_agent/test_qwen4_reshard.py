@@ -51,6 +51,18 @@ def test_rebuild_layouts_and_greedy_acceptance(tmp_path):
             smoke.check_stages(changed)
 
 
+def test_four_card_reshard_never_expands_device_mask(monkeypatch, tmp_path):
+    args = SimpleNamespace(model_path=tmp_path, sglang_root=tmp_path)
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0,1,2,3")
+    for tp, base, _, _ in smoke.STAGES.values():
+        env, _ = smoke.reference_args(args, tmp_path, tp, base)
+        assert env["ASCEND_RT_VISIBLE_DEVICES"] == "0,1,2,3"
+    for bad in ("0,1,2", "0,2,1,3", "4,5,6,7"):
+        monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", bad)
+        with pytest.raises(ValueError, match="rank order"):
+            smoke.reference_args(args, tmp_path, 2, 0)
+
+
 def test_engine_rpc_uses_only_wire_scalars(monkeypatch, tmp_path):
     calls = []
 
