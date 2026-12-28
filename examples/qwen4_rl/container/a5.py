@@ -51,6 +51,9 @@ def devices():
 
 def docker_command(args, result):
     live = not args.stage.startswith("check-")
+    reshard = getattr(args, "reshard", False)
+    if reshard and args.stage != "pd-train-cycle":
+        raise ValueError("--reshard requires pd-train-cycle")
     cmd = [
         "docker",
         "run",
@@ -62,7 +65,7 @@ def docker_command(args, result):
         "--security-opt",
         "no-new-privileges",
         "--shm-size",
-        "128g" if live else "4g",
+        "640g" if reshard else ("128g" if live else "4g"),
         "--ulimit",
         "nofile=1048576:1048576",
         "--network",
@@ -78,6 +81,8 @@ def docker_command(args, result):
         "-v",
         "/etc/ascend_install.info:/etc/ascend_install.info:ro",
     ]
+    if reshard:
+        cmd.extend(["-e", "UA_QWEN4_PDT_RESHARD=1"])
     if args.stage in {"pd-swap", "pd-rebalance"} and getattr(args, "reference_dir", None):
         cmd += ["-v", f"{args.reference_dir}:/pd-reference", "-e", "UA_PD_REFERENCE_DIR=/pd-reference"]
     if live:
@@ -117,12 +122,15 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, default=WORKSPACE)
     parser.add_argument("--steps", type=int, default=2, help="synchronous GRPO updates for training stages")
+    parser.add_argument("--reshard", action="store_true", help="Verify the final PDT update across TP4 and two TP2 engines")
     parser.add_argument("--watch-until", type=datetime.fromisoformat, help="run when idle until this ISO time")
     parser.add_argument(
         "--run", action="store_true", help="execute in an allocated time slot, otherwise print the command"
     )
     parser.add_argument("--image", required=True, help="trusted image with a Bash entrypoint and backend dependencies")
     args = parser.parse_args()
+    if args.reshard and args.stage != "pd-train-cycle":
+        parser.error("--reshard requires pd-train-cycle")
     if args.stage in {"pd-train-swap", "pd-train-rebalance"} and args.steps < 2:
         parser.error("Switching requires at least two training steps")
     if args.steps < 1 or (args.steps != 2 and args.stage not in TRAIN_STAGES):
@@ -192,7 +200,7 @@ def run_once(args, deadline=None):
     (result / "job-exit-code").write_text(str(job.returncode) + "\n")
     issues = []
     if live and args.stage in TRAIN_STAGES:
-        summary = verify(result / "console.log", args.stage, args.steps)
+        summary = verify(result / "console.log", args.stage, args.steps, reshard=getattr(args, "reshard", False))
         issues = summary["issues"]
         if "pdt" in summary:
             summary["container_wall_s"] = elapsed

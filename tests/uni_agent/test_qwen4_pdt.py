@@ -70,6 +70,54 @@ def report(tmp_path: Path, lines, mode="cycle", steps=1):
     return verify(path, "pd-train-" + mode, steps)
 
 
+def test_trained_round_trip_requires_final_version_and_both_actors(tmp_path):
+    import json
+
+    log = tmp_path / "console.log"
+    lines = list(events("cycle"))
+    exports = [f"UA_QWEN4_TRACE event=pdt_snapshot version=1 slot={i} elapsed_ns=500000000" for i in range(2)]
+    output = tmp_path / "reshard.json"
+    stages = [
+        ("tp4_source", 4, 0, ["trained/tp2_a", "trained/tp2_b"]),
+        ("tp2_a", 2, 0, ["tp4_source"]),
+        ("tp2_b", 2, 2, ["tp4_source"]),
+        ("tp4_restored", 4, 0, ["tp2_a", "tp2_b"]),
+    ]
+    rows = [
+        dict(stage=name, tp=tp, base_gpu_id=base, sources=sources, greedy_ids=[tp] * 4)
+        for name, tp, base, sources in stages
+    ]
+    evidence = dict(success=True, version="1", trained_step=1, stages=rows)
+
+    def check(extra):
+        log.write_text("\n".join(lines + extra), encoding="utf-8")
+        return verify(log, "pd-train-cycle", 1, reshard=True)
+
+    assert check(exports)["issues"]
+    output.write_text(json.dumps(evidence))
+    assert not check(exports)["issues"]
+    assert check(exports[:1])["issues"]
+    assert check(exports + exports)["issues"]
+    for key, value in (("version", "0"), ("trained_step", 2), ("success", False), ("stages", rows[:-1])):
+        output.write_text(json.dumps({**evidence, key: value}))
+        assert check(exports)["issues"]
+    rows[-1]["greedy_ids"][1] += 1
+    output.write_text(json.dumps(evidence))
+    assert check(exports)["issues"]
+
+
+def test_snapshot_launch_requires_explicit_cycle_step(tmp_path, monkeypatch, capsys):
+    args = ["launch.py", "--pd", "--pd-switch", "cycle", "--smoke-dir", "demo", "--pdt-snapshot-dir", str(tmp_path)]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit):
+        launch.main()
+    monkeypatch.setattr(sys, "argv", [*args, "--steps", "1"])
+    launch.main()
+    preview = capsys.readouterr().out
+    assert "custom.qwen4_pdt_snapshot_step=1" in preview
+    assert "custom.qwen4_pdt_snapshot_dir=" in preview
+
+
 @pytest.mark.parametrize("mode", ["cycle", "static"])
 def test_accepted_round(tmp_path, monkeypatch, capsys, mode):
     monkeypatch.delenv("ROLLOUT_GPU_MEM_UTIL", raising=False)

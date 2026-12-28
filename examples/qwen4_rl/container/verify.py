@@ -1,5 +1,6 @@
 """Validate synchronous Qwen4 updates from the actual verl console log."""
 
+import json
 import math
 import re
 from collections import Counter
@@ -34,7 +35,34 @@ def _metrics(line):
     return fields
 
 
-def verify(log, stage, expected_steps=2, *, weight_ipc="device"):
+def _verify_reshard(path, step, exports, issues):
+    expected = [
+        ("tp4_source", 4, 0, ["trained/tp2_a", "trained/tp2_b"]),
+        ("tp2_a", 2, 0, ["tp4_source"]),
+        ("tp2_b", 2, 2, ["tp4_source"]),
+        ("tp4_restored", 4, 0, ["tp2_a", "tp2_b"]),
+    ]
+    if sorted(exports) != [(step, 0), (step, 1)] or any(t <= 0 for t in exports.values()):
+        issues.append("Missing PDT training snapshots or incorrect export versions")
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+        if report["success"] is not True or report["version"] != str(step) or report["trained_step"] != step:
+            raise ValueError("Expected the final published training version")
+        stages = report["stages"]
+        if [(s["stage"], s["tp"], s["base_gpu_id"], s["sources"]) for s in stages] != expected:
+            raise ValueError("Incomplete trained TP round trip")
+        tokens = {}
+        for row in stages:
+            ids = row["greedy_ids"]
+            if len(ids) != 4 or any(type(i) is not int or i < 0 for i in ids) or tokens.setdefault(row["tp"], ids) != ids:
+                raise ValueError("Invalid or divergent same-TP greedy results")
+        return {**report, "snapshot_s_by_slot": {slot: ns / 1e9 for (_, slot), ns in exports.items()}}
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        issues.append(f"Invalid trained TP evidence: {exc}")
+        return {"success": False}
+
+
+def verify(log, stage, expected_steps=2, *, weight_ipc="device", reshard=False):
     """Require evidence of rollout routing and weight publication. Never infer success from exit status alone."""
     if expected_steps < 1:
         raise ValueError("expected_steps must be positive")
@@ -47,11 +75,21 @@ def verify(log, stage, expected_steps=2, *, weight_ipc="device"):
     transports = set()
     batches = []
     issues = []
+    exports = {}
     pdt = RoundReport(stage, expected_steps, issues) if stage in PDT_STAGES else None
     with log.open(encoding="utf-8", errors="replace") as source:
         for raw in source:
             line = ANSI.sub("", raw)
-            if pdt and "UA_QWEN4_TRACE event=" in line:
+            if pdt and "UA_QWEN4_TRACE event=pdt_snapshot " in line:
+                match = re.search(r"event=pdt_snapshot version=(\d+) slot=(\d+) elapsed_ns=(\d+)\b", line)
+                if not reshard or not match:
+                    issues.append("Unexpected or malformed PDT snapshot")
+                else:
+                    version, slot, duration = map(int, match.groups())
+                    if (version, slot) in exports:
+                        issues.append("Duplicate PDT snapshot export")
+                    exports[version, slot] = duration
+            elif pdt and "UA_QWEN4_TRACE event=" in line:
                 pdt.observe(line)
             if "generate_sequences summary:" in line:
                 summary = line.split("generate_sequences summary:", 1)[1].partition("failure_reasons=")[0]
@@ -141,7 +179,13 @@ def verify(log, stage, expected_steps=2, *, weight_ipc="device"):
         for version in range(expected_steps + 1):
             if (role, replica, version) not in published:
                 issues.append(f"No successful publication for {role} replica {replica} v{version}")
+    evidence = {}
+    if reshard:
+        if stage != "pd-train-cycle":
+            issues.append("Training snapshots require a PDT cycle")
+        evidence["reshard"] = _verify_reshard(log.parent / "reshard.json", expected_steps, exports, issues)
     return {
+        **evidence,
         **({"pdt": pdt.finish(kept)} if pdt else {}),
         "expected_steps": expected_steps,
         "zero_gradient_steps": [i for i, s in kept.items() if s.get("actor/grad_norm") == 0],

@@ -52,6 +52,29 @@ def greedy(engine, ids):
     return tokens
 
 
+def restore_args(stage, directory, trained):
+    """Bootstrap TP4 from trained replicas, then verify every return to the same TP."""
+    sources = STAGES[stage][2]
+    if trained is None and not sources:
+        return None
+    if not sources:
+        return dict(
+            path=str(trained / "tp2_a"),
+            replica_path=str(trained / "tp2_b"),
+            verify_reference=False,
+            require_changed=True,
+        )
+    params = dict(
+        path=str(directory / sources[0]),
+        replica_path=str(directory / sources[1]) if len(sources) == 2 else None,
+        verify_reference=True,
+    )
+    if trained is not None:
+        reference = directory / "tp4_source" if stage == "tp4_restored" else trained / stage
+        params.update(reference_path=str(reference), require_changed=True)
+    return params
+
+
 def worker(stage, args, directory, version, ids):
     tp, base, sources, export = STAGES[stage]
     env, argv = reference_args(args, directory, tp, base)
@@ -63,18 +86,16 @@ def worker(stage, args, directory, version, ids):
 
     load_plugins()
     with Engine(server_args=prepare_server_args(argv)) as engine:
-        before = greedy(engine, ids)
-        if sources:
-            engine.collective_rpc(
-                "qwen4_tp_snapshot",
-                action="restore",
-                path=str(directory / sources[0]),
-                replica_path=str(directory / sources[1]) if len(sources) == 2 else None,
-                version=version,
-                verify_reference=True,
-            )
-            if greedy(engine, ids) != before:
+        trained = getattr(args, "trained_dir", None)
+        before = greedy(engine, ids) if trained is None else None
+        params = restore_args(stage, directory, trained)
+        if params:
+            engine.collective_rpc("qwen4_tp_snapshot", action="restore", version=version, **params)
+            tokens = greedy(engine, ids)
+            if before is not None and tokens != before:
                 raise RuntimeError(f"{stage}: greedy tokens changed after resharding")
+        else:
+            tokens = before
         if export:
             destination = directory / stage
             destination.mkdir(mode=0o700)
@@ -86,7 +107,9 @@ def worker(stage, args, directory, version, ids):
                 verify_reference=False,
             )
     # A missing marker also catches a worker that exited early with status 0.
-    result = {"stage": stage, "tp": tp, "base_gpu_id": base, "sources": sources, "greedy_ids": before}
+    if trained is not None and not sources:
+        sources = ("trained/tp2_a", "trained/tp2_b")
+    result = {"stage": stage, "tp": tp, "base_gpu_id": base, "sources": sources, "greedy_ids": tokens}
     (directory / f"{stage}.json").write_text(json.dumps(result), encoding="utf-8")
 
 
@@ -119,7 +142,18 @@ def run(args):
     if args.report.exists():
         raise FileExistsError(args.report)
     args.report.parent.mkdir(parents=True, exist_ok=True)
-    version = secrets.token_hex(16)
+    if (args.trained_dir is None) != (args.trained_step is None):
+        raise ValueError("Supply both --trained-dir and --trained-step")
+    if args.trained_dir is not None:
+        if args.trained_step < 1:
+            raise ValueError("Expected a positive training step")
+        args.trained_dir = args.trained_dir.resolve(strict=True)
+        for replica in ("tp2_a", "tp2_b"):
+            for rank in (0, 1):
+                path = args.trained_dir / replica / f"rank-{rank}" / "weights.safetensors"
+                if not path.is_file():
+                    raise FileNotFoundError(path)
+    version = str(args.trained_step) if args.trained_dir is not None else secrets.token_hex(16)
     stages = []
     # Engine.shutdown tears down all descendants of its caller. Isolate ownership
     # and runtime globals in a fresh interpreter for each sequential engine.
@@ -136,7 +170,9 @@ def run(args):
             stages.append(json.loads((directory / f"{stage}.json").read_text(encoding="utf-8")))
     check_stages(stages)
     with args.report.open("x", encoding="utf-8") as report:
-        json.dump({"success": True, "version": version, "stages": stages}, report, indent=2)
+        json.dump(
+            {"success": True, "version": version, "trained_step": args.trained_step, "stages": stages}, report, indent=2
+        )
 
 
 def main():
@@ -146,6 +182,8 @@ def main():
     parser.add_argument("--report", required=True, type=Path, help="New JSON file, created only after all checks pass")
     parser.add_argument("--sglang-root", type=Path, default=Path(__file__).resolve().parent / "../../../sglang")
     parser.add_argument("--input-ids", type=Path, help="Optional preflight prompt JSON instead of synthetic token IDs")
+    parser.add_argument("--trained-dir", type=Path, help="Directory with tp2_a and tp2_b exported from the PDT actors")
+    parser.add_argument("--trained-step", type=int, help="Published training version for both source snapshots")
     args = parser.parse_args()
     args.sglang_root = args.sglang_root.resolve()
     run(args)

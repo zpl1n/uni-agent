@@ -5,6 +5,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -109,6 +110,21 @@ def main(stage, steps=2, *, kernel_arch="3510"):
         args.append("--pd")
         if stage != "pd-train":
             args.extend(("--pd-switch", stage.removeprefix("pd-train-")))
+    if stage == "pd-train-cycle" and os.environ.get("UA_QWEN4_PDT_RESHARD") == "1":
+        # The training job must release the devices before rebuilding the engines.
+        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="pdt-trained-") as source:
+            run(*args, "--pdt-snapshot-dir", source)
+            run(
+                EXAMPLE / "tp_reshard_smoke.py",
+                "--trained-dir", source,
+                "--trained-step", steps,
+                "--model-path", "/model",
+                "--sglang-root", "/ua/sglang",
+                "--scratch-dir", "/dev/shm",
+                "--input-ids", OUT / "prompt.json",
+                "--report", OUT / "reshard.json",
+            )
+        return
     run(*args)
     if stage == "check-sglang":
         os.environ["LOG_DIR"] = str(OUT / "pd-config")

@@ -175,6 +175,7 @@ def main():
     parser.add_argument("--task-config", type=Path)
     parser.add_argument("--smoke-dir", type=Path, help="use task.yaml and both Parquet splits from smoke_data.py")
     parser.add_argument("--steps", type=int, help="number of synchronous updates (default 2)")
+    parser.add_argument("--pdt-snapshot-dir", type=Path, help="Export two TP2 replicas after the final PDT update")
     parser.add_argument("--model", type=Path, help="trusted Qwen4-35B-A3B checkpoint directory")
     parser.add_argument("--train", type=Path, help="agent training parquet")
     parser.add_argument("--val", type=Path, help="agent validation parquet")
@@ -190,6 +191,8 @@ def main():
         parser.error("--pd-switch requires at least two steps")
     if args.steps is not None and args.steps < 1:
         parser.error("--steps must be positive")
+    if args.pdt_snapshot_dir and (args.pd_switch != "cycle" or not args.steps):
+        parser.error("--pdt-snapshot-dir requires --pd-switch cycle and explicit --steps")
     workspace = args.workspace.resolve()
     if args.smoke_dir:
         if args.train or args.val or args.task_config:
@@ -210,6 +213,14 @@ def main():
         if args.check_sources:
             return
         extra = overrides(args.backend, task, args.pd, smoke=bool(args.smoke_dir), pd_switch=args.pd_switch)
+        if args.pdt_snapshot_dir:
+            destination = args.pdt_snapshot_dir.resolve()
+            if args.run and (not destination.is_dir() or any(destination.iterdir())):
+                parser.error("PDT snapshots require an empty directory")
+            extra.extend([
+                f"++actor_rollout_ref.rollout.custom.qwen4_pdt_snapshot_dir={json.dumps(str(destination))}",
+                f"++actor_rollout_ref.rollout.custom.qwen4_pdt_snapshot_step={args.steps}",
+            ])
     except ValueError as exc:
         parser.error(str(exc))
     verl = workspace / "verl-qwen4"

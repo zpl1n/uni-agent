@@ -68,7 +68,7 @@ def test_engine_rpc_uses_only_wire_scalars(monkeypatch, tmp_path):
             assert method == "qwen4_tp_snapshot"
             assert all(type(v) in (str, bool, int, float, type(None)) for v in kwargs.values())
             assert kwargs["version"] == "step-3"
-            if kwargs["action"] == "restore":
+            if kwargs["action"] == "restore" and not kwargs.get("require_changed"):
                 assert kwargs["verify_reference"] is True
             calls.append(kwargs)
 
@@ -84,3 +84,18 @@ def test_engine_rpc_uses_only_wire_scalars(monkeypatch, tmp_path):
     assert [c["action"] for c in calls] == ["export", "restore", "export", "restore", "export", "restore"]
     assert calls[0]["path"] == calls[1]["path"] == calls[3]["path"]
     assert (calls[2]["path"], calls[4]["path"]) == (calls[5]["path"], calls[5]["replica_path"])
+    args.trained_dir = tmp_path / "trained"
+    work = tmp_path / "rebuild"
+    work.mkdir()
+    calls.clear()
+    for stage in smoke.STAGES:
+        smoke.worker(stage, args, work, "step-3", [3])
+    imports = [c for c in calls if c["action"] == "restore"]
+    assert len(imports) == 4 and all(c["require_changed"] for c in imports)
+    first, a, b, last = imports
+    assert not first["verify_reference"]
+    assert first["path"] == a["reference_path"] == str(args.trained_dir / "tp2_a")
+    assert first["replica_path"] == b["reference_path"] == str(args.trained_dir / "tp2_b")
+    assert last["reference_path"] == a["path"] == b["path"] == str(work / "tp4_source")
+    assert all(c["verify_reference"] for c in (a, b, last))
+    assert last["path"] == str(work / "tp2_a") and last["replica_path"] == str(work / "tp2_b")
