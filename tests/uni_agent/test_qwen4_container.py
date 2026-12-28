@@ -36,6 +36,12 @@ def test_switch_profile_is_explicit_and_stage_specific(monkeypatch, tmp_path):
     cmd = a5.docker_command(args, tmp_path)
     assert "SGLANG_NPU_IPC_SYNC=1" in cmd and "SGLANG_NPU_TP_DIAGNOSTICS=1" not in cmd
     args.sync_ipc = False
+    assert "UA_QWEN4_ROLLOUT_HCCL_DEFAULT=1" not in cmd
+    args.rollout_hccl_default = True
+    cmd = a5.docker_command(args, tmp_path)
+    assert "UA_QWEN4_ROLLOUT_HCCL_DEFAULT=1" in cmd
+    assert not any(arg.startswith("HCCL_OP_EXPANSION_MODE=") for arg in cmd)
+    args.rollout_hccl_default = False
     args.prewarm_tp = True
     assert "UA_QWEN4_PREWARM_TP=1" in a5.docker_command(args, tmp_path)
     args.prewarm_tp = False

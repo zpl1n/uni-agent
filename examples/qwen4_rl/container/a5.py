@@ -54,8 +54,9 @@ def docker_command(args, result):
     reshard = getattr(args, "reshard", False)
     diagnose_tp = getattr(args, "diagnose_tp", False)
     sync_ipc = getattr(args, "sync_ipc", False)
-    if (diagnose_tp or sync_ipc) and args.stage != "pd-train-cycle":
-        raise ValueError("--diagnose-tp and --sync-ipc require pd-train-cycle")
+    rollout_hccl_default = getattr(args, "rollout_hccl_default", False)
+    if (diagnose_tp or sync_ipc or rollout_hccl_default) and args.stage != "pd-train-cycle":
+        raise ValueError("--diagnose-tp, --sync-ipc and --rollout-hccl-default require pd-train-cycle")
     prewarm_tp = getattr(args, "prewarm_tp", False)
     if prewarm_tp and args.stage != "pd-train-cycle":
         raise ValueError("--prewarm-tp requires pd-train-cycle")
@@ -91,6 +92,8 @@ def docker_command(args, result):
         "-v",
         "/etc/ascend_install.info:/etc/ascend_install.info:ro",
     ]
+    if rollout_hccl_default:
+        cmd.extend(["-e", "UA_QWEN4_ROLLOUT_HCCL_DEFAULT=1"])
     if diagnose_tp:
         cmd.extend(["-e", "SGLANG_NPU_TP_DIAGNOSTICS=1", "-e", "ASCEND_PROCESS_LOG_PATH=/results/plog"])
     if sync_ipc:
@@ -144,6 +147,9 @@ def main():
     parser.add_argument("--workspace", type=Path, default=WORKSPACE)
     parser.add_argument("--steps", type=int, default=2, help="synchronous GRPO updates for training stages")
     parser.add_argument("--diagnose-tp", action="store_true", help="Check BF16 TP sums at each rollout handoff")
+    parser.add_argument(
+        "--rollout-hccl-default", action="store_true", help="Use the runtime HCCL expansion default only in PD servers"
+    )
     parser.add_argument("--sync-ipc", action="store_true", help="Keep IPC storage alive through NPU copy completion")
     parser.add_argument("--prewarm-tp", action="store_true", help="Run a TP collective at rollout startup")
     parser.add_argument("--profile-switch", action="store_true", help="Profile three TP2 PD round trips or each in-step PDT change")
@@ -154,8 +160,8 @@ def main():
     )
     parser.add_argument("--image", required=True, help="trusted image with a Bash entrypoint and backend dependencies")
     args = parser.parse_args()
-    if (args.diagnose_tp or args.sync_ipc) and args.stage != "pd-train-cycle":
-        parser.error("--diagnose-tp and --sync-ipc require pd-train-cycle")
+    if (args.diagnose_tp or args.sync_ipc or args.rollout_hccl_default) and args.stage != "pd-train-cycle":
+        parser.error("--diagnose-tp, --sync-ipc and --rollout-hccl-default require pd-train-cycle")
     if args.prewarm_tp and args.stage != "pd-train-cycle":
         parser.error("--prewarm-tp requires pd-train-cycle")
     if args.profile_switch and args.stage not in {"pd-rebalance", "pd-train-cycle"}:
