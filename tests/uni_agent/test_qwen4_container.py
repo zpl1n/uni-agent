@@ -27,6 +27,15 @@ def test_switch_profile_is_explicit_and_stage_specific(monkeypatch, tmp_path):
     assert "SGLANG_PD_SWITCH_PROFILE_DIR=/results/switch-profiles" in cmd
     assert "UA_QWEN4_PDT_RESHARD=1" in cmd and flag not in cmd
     assert "UA_QWEN4_PREWARM_TP=1" not in cmd
+    assert "SGLANG_NPU_IPC_SYNC=1" not in cmd and "SGLANG_NPU_TP_DIAGNOSTICS=1" not in cmd
+    args.diagnose_tp = True
+    cmd = a5.docker_command(args, tmp_path)
+    assert "SGLANG_NPU_TP_DIAGNOSTICS=1" in cmd and "SGLANG_NPU_IPC_SYNC=1" not in cmd
+    args.diagnose_tp = False
+    args.sync_ipc = True
+    cmd = a5.docker_command(args, tmp_path)
+    assert "SGLANG_NPU_IPC_SYNC=1" in cmd and "SGLANG_NPU_TP_DIAGNOSTICS=1" not in cmd
+    args.sync_ipc = False
     args.prewarm_tp = True
     assert "UA_QWEN4_PREWARM_TP=1" in a5.docker_command(args, tmp_path)
     args.prewarm_tp = False

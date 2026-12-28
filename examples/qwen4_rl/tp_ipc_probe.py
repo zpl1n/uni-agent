@@ -90,6 +90,9 @@ def main():
     args = parser.parse_args()
     if os.getenv("ASCEND_RT_VISIBLE_DEVICES") != "0,1,2,3" or args.buckets not in range(1, 128):
         parser.error("Expected four private visible NPUs in order and 1..127 buckets")
+    # Multiple process groups on the same card must not bind the same HCCL port.
+    os.environ.setdefault("HCCL_HOST_SOCKET_PORT_RANGE", "auto")
+    os.environ.setdefault("HCCL_NPU_SOCKET_PORT_RANGE", "auto")
     ctx = get_context("spawn")
     ports = set()
     while len(ports) < 3:
