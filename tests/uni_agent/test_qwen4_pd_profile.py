@@ -66,6 +66,34 @@ def test_critical_rank_and_inclusive_times(tmp_path):
     assert total == pytest.approx(row["wall_s"], abs=1e-16)
 
 
+@pytest.mark.parametrize("training", [False, True])
+def test_rank_can_finish_after_controller_reply(tmp_path, training):
+    row = _switch(tmp_path)
+    row["commit_end_ns"] = row["start_ns"] + 83
+    if training:
+        row.update(version=0, end_ns=row["commit_end_ns"])
+    result = summarize(tmp_path, [row], 2)["epochs"][0]
+    assert result["critical_rank"] == 1
+    assert result["rank_tail_s"] == 2e-9
+    assert result["controller_wall_s"] == (83e-9 if training else 100e-9)
+    assert result["health_s"] == (0 if training else 15e-9)
+    assert result["health_wall_s"] == (0 if training else 17e-9)
+    assert result["wall_s"] == (85e-9 if training else 100e-9)
+    accounted = result["prepare_s"] + result["commit_outer_s"] + result["health_s"]
+    accounted += sum(f["self_s"] for f in result["functions"].values())
+    assert accounted == pytest.approx(result["wall_s"], abs=1e-16)
+
+
+def test_no_rank_or_unready_rank_at_reply(tmp_path):
+    row = _switch(tmp_path)
+    row["commit_end_ns"] = row["start_ns"] + 70
+    with pytest.raises(ValueError, match="every rank"):
+        summarize(tmp_path, [row], 2)
+    row["commit_end_ns"] = row["end_ns"] = row["start_ns"] + 83
+    with pytest.raises(ValueError, match="Readiness"):
+        summarize(tmp_path, [row], 2)
+
+
 def test_multiple_directions_and_time_weighted_shares(tmp_path):
     epochs = [_switch(tmp_path), _switch(tmp_path, 2), _switch(tmp_path, 3, finish=150, work=0)]
     directions = summarize(tmp_path, epochs, 2)["directions"]

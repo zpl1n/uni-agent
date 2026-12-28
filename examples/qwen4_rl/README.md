@@ -187,6 +187,8 @@ python examples/qwen4_rl/container/a5.py pd-train-cycle --steps 1 \
 
 同一实例再次成为 Prefill 时，原有的 Decode 可能仍缓存旧的 rank 端口。启用角色切换的 Decode 在命中缓存时复查 `/route`，对端代次或地址变更时重新发送 KV 参数。静态且无代次的连接保留原有缓存行为。每次切换后先写入控制器时间窗，再验证全部 P/D 配对。若任一请求失败，已落盘的窗口仅用于排查，不能视为全程通过。
 
+调度器的响应可能早于另一个 TP rank 完成。按 `controller_wall_s` 读取原始控制器耗时，`rank_tail_s` 是最晚 rank 超出提交回包的时间。独立服务的 `health_wall_s` 记录完整健康检查，`health_s` 仅计没有与提交重叠的部分。训练模式没有健康探针。`wall_s` 和函数占比以控制器与所有 rank 都完成为准。任何跨到下一次切换的提交都不能通过校验。
+
 ## 源码准备
 
 Uni-Agent 维护任务、Gateway、训练入口和端到端验收。[sources.lock.json](sources.lock.json) 按完整 Git 提交锁定两个独立仓库，分支名仅用于首次获取代码。两份源码与 `uni-agent` 目录同级。

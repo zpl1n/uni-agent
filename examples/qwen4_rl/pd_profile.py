@@ -48,13 +48,18 @@ def _aggregate(rows):
         start, prepared = row["start_ns"], row["prepare_end_ns"]
         committed, end = row["commit_end_ns"], row["end_ns"]
         critical = row["ranks"][row["critical_rank"]]
-        # Rank intervals overlap. Only the last finisher is charged to wall time.
+        # Rank 0 can return while another TP worker is still committing.
+        # Only charge readiness checks after that worker has also finished.
+        finished = max(committed, critical["end_ns"])
         elapsed.update(
-            wall_s=end - start,
+            wall_s=max(end, finished) - start,
+            controller_wall_s=end - start,
+            rank_tail_s=finished - committed,
+            health_wall_s=end - committed,
             prepare_s=prepared - start,
-            health_s=end - committed,
-            commit_s=committed - prepared,
-            commit_outer_s=(critical["start_ns"] - prepared) + (committed - critical["end_ns"]),
+            health_s=max(0, end - finished),
+            commit_s=finished - prepared,
+            commit_outer_s=(critical["start_ns"] - prepared) + (finished - critical["end_ns"]),
         )
         for name, stats in critical["functions"].items():
             functions[name].update(stats)
@@ -80,7 +85,7 @@ def summarize(directory: Path, epochs: list[dict], tp: int) -> dict:
     """Join scheduler calls to non-overlapping controller windows using perf_counter_ns.
 
     Raw rank records retain nanoseconds. The per-direction shares are ratios of sums,
-    with the entire controller latency (including readiness checks) as denominator.
+    with the time until both the controller and all TP ranks finish as denominator.
     """
     if type(tp) is not int or tp < 1 or not epochs:
         raise ValueError("Expected a TP group and at least one switch")
@@ -108,7 +113,7 @@ def summarize(directory: Path, epochs: list[dict], tp: int) -> dict:
         if pids.setdefault(rank, pid) != pid or len(set(pids.values())) != len(pids):
             raise ValueError("TP worker identity changed or aliased")
         start, end = record["start_ns"], record["end_ns"]
-        row = next((r for r in rows if r["start_ns"] <= start and end <= r["commit_end_ns"]), None)
+        row = next((r for r in rows if r["start_ns"] <= start < r["commit_end_ns"]), None)
         if row is None or row["direction"] != _direction(record):
             raise ValueError(f"Unmatched PD rank profile {path.name}")
         if record["prepare"]:
@@ -119,14 +124,21 @@ def summarize(directory: Path, epochs: list[dict], tp: int) -> dict:
         else:
             row["ranks"][rank] = record
 
-    for row in rows:
+    for index, row in enumerate(rows):
         ranks = row["ranks"]
-        prepared = {r["rank"] for r in row["prepares"] if r["end_ns"] <= row["prepare_end_ns"]}
+        prepared = {r["rank"] for r in row["prepares"] if r["start_ns"] < row["prepare_end_ns"]}
         if None in ranks or len(prepared) != tp:
             raise ValueError(f"Incomplete TP coverage at epoch {row['epoch']}")
         if any(r["end_ns"] > ranks[r["rank"]]["start_ns"] for r in row["prepares"]):
             raise ValueError("Preflight overlaps or follows its rank's commit")
+        if not any(r["end_ns"] <= row["commit_end_ns"] for r in ranks):
+            raise ValueError("Controller response precedes every rank completion")
         row["critical_rank"] = max(range(tp), key=lambda rank: ranks[rank]["end_ns"])
+        last = ranks[row["critical_rank"]]["end_ns"]
+        if index + 1 < len(rows) and last > rows[index + 1]["start_ns"]:
+            raise ValueError("Commit overlaps next controller window")
+        if "version" not in row and last > row["end_ns"]:
+            raise ValueError("Readiness completed before TP commit")
         row.update(_aggregate([row]))
     return {"tp": tp, "epochs": rows, "directions": {name: _aggregate(group) for name, group in directions.items()}}
 
