@@ -406,13 +406,16 @@ def run(args):
             for epoch in range(1, 2 * args.switch_cycles + 1):
                 changes = {slot: opposite[services[slot]["role"]] for slot in moving}
                 elapsed = switch_roles(children, services, changes, directory, epoch, args.timeout, timings=timings)
+                if timings is not None:
+                    # Keep the controller windows if the next paired request times out.
+                    # Only publish the full report after all probes have passed.
+                    (directory / "switch-epochs.json").write_text(json.dumps(timings, indent=2), encoding="utf-8")
                 verify_topology(args, children, services, directory, ids, text, references, epoch, elapsed)
     if timings is not None:
         if __package__:
             from .pd_profile import summarize
         else:
             from pd_profile import summarize
-        (directory / "switch-epochs.json").write_text(json.dumps(timings, indent=2), encoding="utf-8")
         report = summarize(profiles, timings, tp=2)
         (directory / "switch-profile.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
