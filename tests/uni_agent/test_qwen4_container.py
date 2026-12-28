@@ -14,13 +14,19 @@ from examples.qwen4_rl.container.verify import verify
 pytestmark = [pytest.mark.cpu, pytest.mark.level0]
 
 
-def test_switch_profile_is_explicit_and_rebalance_only(monkeypatch, tmp_path):
+def test_switch_profile_is_explicit_and_stage_specific(monkeypatch, tmp_path):
     monkeypatch.setattr(a5, "devices", lambda: ["--device", "/dev/davinci0"])
-    args = SimpleNamespace(stage="pd-rebalance", workspace="/wk", model="/weights", steps=2)
+    args = SimpleNamespace(stage="pd-rebalance", workspace="/wk", model="/weights", steps=2, image="example:latest")
     flag = "UA_QWEN4_PROFILE_SWITCH=1"
     assert flag not in a5.docker_command(args, tmp_path)
     args.profile_switch = True
     assert flag in a5.docker_command(args, tmp_path)
+    args.stage = "pd-train-cycle"
+    args.reshard = True
+    cmd = a5.docker_command(args, tmp_path)
+    assert "SGLANG_PD_SWITCH_PROFILE_DIR=/results/switch-profiles" in cmd
+    assert "UA_QWEN4_PDT_RESHARD=1" in cmd and flag not in cmd
+    args.reshard = False
     args.stage = "pd-swap"
     with pytest.raises(ValueError, match="requires pd-rebalance"):
         a5.docker_command(args, tmp_path)

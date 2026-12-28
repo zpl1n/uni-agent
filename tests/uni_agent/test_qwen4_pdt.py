@@ -120,6 +120,7 @@ def test_snapshot_launch_requires_explicit_cycle_step(tmp_path, monkeypatch, cap
 
 @pytest.mark.parametrize("mode", ["cycle", "static"])
 def test_accepted_round(tmp_path, monkeypatch, capsys, mode):
+    monkeypatch.setenv("SGLANG_PD_SWITCH_PROFILE_DIR", str(tmp_path))
     monkeypatch.delenv("ROLLOUT_GPU_MEM_UTIL", raising=False)
     monkeypatch.setattr(
         sys, "argv", ["launch.py", "--pd", "--pd-switch", mode, "--smoke-dir", "demo", "--steps", "1"]
@@ -128,6 +129,7 @@ def test_accepted_round(tmp_path, monkeypatch, capsys, mode):
     preview = capsys.readouterr().out
     for option in ["GEN_TP=2", "ROLLOUT_GPU_MEM_UTIL=0.70", "PDTFramework", "PDTAdapter", "qwen4_pdt_mode=" + mode]:
         assert option in preview
+    assert ("runtime_env.env_vars.SGLANG_PD_SWITCH_PROFILE_DIR=" in preview) == (mode == "cycle")
     s = report(tmp_path, list(reversed(list(events(mode)))), mode)
     assert not s["issues"]
     assert s["pdt"]["all_steps"]["trajectories_per_s"] == 3.2

@@ -53,8 +53,8 @@ def docker_command(args, result):
     live = not args.stage.startswith("check-")
     reshard = getattr(args, "reshard", False)
     profile_switch = getattr(args, "profile_switch", False)
-    if profile_switch and args.stage != "pd-rebalance":
-        raise ValueError("--profile-switch requires pd-rebalance")
+    if profile_switch and args.stage not in {"pd-rebalance", "pd-train-cycle"}:
+        raise ValueError("--profile-switch requires pd-rebalance or pd-train-cycle")
     if reshard and args.stage != "pd-train-cycle":
         raise ValueError("--reshard requires pd-train-cycle")
     cmd = [
@@ -85,7 +85,10 @@ def docker_command(args, result):
         "/etc/ascend_install.info:/etc/ascend_install.info:ro",
     ]
     if profile_switch:
-        cmd.extend(["-e", "UA_QWEN4_PROFILE_SWITCH=1"])
+        if args.stage == "pd-train-cycle":
+            cmd.extend(["-e", "SGLANG_PD_SWITCH_PROFILE_DIR=/results/switch-profiles"])
+        else:
+            cmd.extend(["-e", "UA_QWEN4_PROFILE_SWITCH=1"])
     if reshard:
         cmd.extend(["-e", "UA_QWEN4_PDT_RESHARD=1"])
     if args.stage in {"pd-swap", "pd-rebalance"} and getattr(args, "reference_dir", None):
@@ -127,7 +130,7 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, default=WORKSPACE)
     parser.add_argument("--steps", type=int, default=2, help="synchronous GRPO updates for training stages")
-    parser.add_argument("--profile-switch", action="store_true", help="Profile three TP2 PD rebalance round trips")
+    parser.add_argument("--profile-switch", action="store_true", help="Profile three TP2 PD round trips or each in-step PDT change")
     parser.add_argument("--reshard", action="store_true", help="Verify the final PDT update across TP4 and two TP2 engines")
     parser.add_argument("--watch-until", type=datetime.fromisoformat, help="run when idle until this ISO time")
     parser.add_argument(
@@ -135,8 +138,8 @@ def main():
     )
     parser.add_argument("--image", required=True, help="trusted image with a Bash entrypoint and backend dependencies")
     args = parser.parse_args()
-    if args.profile_switch and args.stage != "pd-rebalance":
-        parser.error("--profile-switch requires pd-rebalance")
+    if args.profile_switch and args.stage not in {"pd-rebalance", "pd-train-cycle"}:
+        parser.error("--profile-switch requires pd-rebalance or pd-train-cycle")
     if args.reshard and args.stage != "pd-train-cycle":
         parser.error("--reshard requires pd-train-cycle")
     if args.stage in {"pd-train-swap", "pd-train-rebalance"} and args.steps < 2:
@@ -173,6 +176,23 @@ def watch_stage(args):
             if time.time() >= deadline:
                 raise SystemExit("Allocation window ended")
             time.sleep(10)
+
+
+def training_profile(result, steps):
+    if __package__:
+        from ..pd_profile import summarize_training
+    else:
+        import sys
+
+        sys.path.insert(0, str(HERE.parent))
+        try:
+            from pd_profile import summarize_training
+        finally:
+            sys.path.pop(0)
+
+    report = summarize_training(result / "switch-profiles", result / "console.log", steps)
+    (result / "switch-profile.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return report["directions"]
 
 
 def run_once(args, deadline=None):
@@ -213,6 +233,11 @@ def run_once(args, deadline=None):
         if "pdt" in summary:
             summary["container_wall_s"] = elapsed
             summary["guard_yielded"] = (result / "yielded").is_file()
+        if getattr(args, "profile_switch", False):
+            try:
+                summary["switch_profile"] = training_profile(result, args.steps)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                issues.append(f"Incomplete training switch profile: {exc}")
         if job.returncode:
             issues.append(f"Container exited with code {job.returncode}")
         (result / "verification.json").write_text(json.dumps(summary, indent=2))

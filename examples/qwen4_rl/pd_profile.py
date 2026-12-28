@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -128,3 +129,51 @@ def summarize(directory: Path, epochs: list[dict], tp: int) -> dict:
         row["critical_rank"] = max(range(tp), key=lambda rank: ranks[rank]["end_ns"])
         row.update(_aggregate([row]))
     return {"tp": tp, "epochs": rows, "directions": {name: _aggregate(group) for name, group in directions.items()}}
+
+
+def summarize_training(directory: Path, log: Path, steps: int) -> dict:
+    """Join TP2 slot 3's cycle traces to scheduler profiles, excluding the preceding drain."""
+    if type(steps) is not int or steps < 1:
+        raise ValueError("Expected a positive number of training steps")
+    roles = ("decode", "prefill", "decode")
+    epochs = {}
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        for number, line in enumerate(stream, 1):
+            line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line)
+            match = re.search(r"UA_QWEN4_TRACE\s+event=pdt_switch\b(.*)", line)
+            if not match:
+                continue
+            pairs = re.findall(r"\s+(\w+)=(\S+)", match[1])
+            fields = dict(pairs)
+            try:
+                version, phase = int(fields["version"]), int(fields["phase"])
+                index = 2 * version + phase
+                if len(fields) != len(pairs) or version not in range(steps) or phase not in (1, 2) or index in epochs:
+                    raise ValueError("unexpected or duplicate switch")
+                old, new = fields["old"], fields["new"]
+                if fields["slot"] != "3" or (old, new) != roles[phase - 1 : phase + 1]:
+                    raise ValueError("wrong slot or role transition")
+                start = int(fields["start_ns"])
+                end = start + int(fields["switch_ns"])
+                drain = int(fields["drain_ns"])
+                if drain < 0:
+                    raise ValueError("negative drain time")
+                epochs[index] = dict(
+                    epoch=index,
+                    version=version,
+                    phase=phase,
+                    old_role=old,
+                    new_role=new,
+                    drain_ns=drain,
+                    start_ns=start,
+                    prepare_end_ns=int(fields["prepare_end_ns"]),
+                    commit_end_ns=end,
+                    end_ns=end,
+                )
+            except (KeyError, ValueError) as exc:
+                raise ValueError(f"Invalid pdt_switch at line {number}: {exc}") from exc
+
+    # Ray logs may arrive out of order. Each policy version must complete both switches.
+    if len(epochs) != 2 * steps:
+        raise ValueError(f"Expected {2 * steps} pdt_switch events, found {len(epochs)}")
+    return summarize(directory, [epochs[i] for i in sorted(epochs)], tp=2)

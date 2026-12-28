@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from examples.qwen4_rl.pd_profile import summarize
+from examples.qwen4_rl.pd_profile import summarize, summarize_training
 
 pytestmark = [pytest.mark.cpu, pytest.mark.level0]
 
@@ -126,3 +126,48 @@ def test_reject_bad_profiles(tmp_path, case):
         path.write_text(json.dumps(item))
     with pytest.raises(ValueError):
         summarize(tmp_path, epochs, 2)
+
+
+def _cycle_trace(directory, index):
+    row = _switch(directory, index)
+    version, phase = divmod(index - 1, 2)
+    return (
+        f"\x1b[36m(Actor pid=123)\x1b[0m UA_QWEN4_TRACE event=pdt_switch version={version} phase={phase + 1} "
+        f"slot=3 old={row['old_role']} new={row['new_role']} drain_ns={index} switch_ns=90 "
+        f"start_ns={row['start_ns']} prepare_end_ns={row['prepare_end_ns']}\x1b[0m"
+    )
+
+
+def test_training_cycle_reorders_ray_logs_and_excludes_drain(tmp_path):
+    log = tmp_path / "train.log"
+    lines = [_cycle_trace(tmp_path, i) for i in (4, 2, 1, 3)]
+    log.write_text("\nUA_QWEN4_TRACE event=pdt_release version=0 slot=3\n".join(lines))
+    report = summarize_training(tmp_path, log, 2)
+    rows = report["epochs"]
+    assert [(r["version"], r["phase"], r["drain_ns"]) for r in rows] == [(0, 1, 1), (0, 2, 2), (1, 1, 3), (1, 2, 4)]
+    assert all(r["wall_s"] == 90e-9 and r["health_s"] == 0 and r["prepare_s"] == 10e-9 for r in rows)
+    assert report["directions"]["prefill->decode"]["samples"] == 2
+    assert report["directions"]["decode->prefill"]["functions"]["engine.batch_register"]["self_pct"] == pytest.approx(
+        100 * 40 / 90
+    )
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement"),
+    [
+        ("event=pdt_switch", "event=other"),
+        ("version=0", "version=1"),
+        ("phase=2", "phase=1"),
+        ("slot=3", "slot=1"),
+        ("old=prefill", "old=decode"),
+        ("drain_ns=2", "drain_ns=-1"),
+        ("prepare_end_ns=410", ""),
+        ("switch_ns=90", "switch_ns=10"),
+        ("start_ns=400", "start_ns=invalid"),
+    ],
+)
+def test_training_cycle_rejects_bad_traces(tmp_path, original, replacement):
+    log = tmp_path / "train.log"
+    log.write_text(_cycle_trace(tmp_path, 1) + "\n" + _cycle_trace(tmp_path, 2).replace(original, replacement))
+    with pytest.raises(ValueError):
+        summarize_training(tmp_path, log, 1)
