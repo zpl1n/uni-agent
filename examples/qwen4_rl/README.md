@@ -189,6 +189,8 @@ python examples/qwen4_rl/container/a5.py pd-train-cycle --steps 1 \
 
 调度器的响应可能早于另一个 TP rank 完成。按 `controller_wall_s` 读取原始控制器耗时，`rank_tail_s` 是最晚 rank 超出提交回包的时间。独立服务的 `health_wall_s` 记录完整健康检查，`health_s` 仅计没有与提交重叠的部分。训练模式没有健康探针。`wall_s` 和函数占比以控制器与所有 rank 都完成为准。任何跨到下一次切换的提交都不能通过校验。
 
+若首次 Prefill 在 TP 集合通信处报错，可在 `pd-train-cycle` 上加 `--prewarm-tp` 做单变量对照。该选项把 SGLang 的 `pre_warm_nccl` 设为真，在每个 rollout TP 组初始化时执行一次小张量 AllReduce。NPU 后端使用 HCCL。预热默认关闭，不改变权重传输方式、角色布局或切换计时起点。记录启动耗时，避免把提前建链误算为端到端加速。
+
 ## 源码准备
 
 Uni-Agent 维护任务、Gateway、训练入口和端到端验收。[sources.lock.json](sources.lock.json) 按完整 Git 提交锁定两个独立仓库，分支名仅用于首次获取代码。两份源码与 `uni-agent` 目录同级。

@@ -120,6 +120,7 @@ def test_snapshot_launch_requires_explicit_cycle_step(tmp_path, monkeypatch, cap
 
 @pytest.mark.parametrize("mode", ["cycle", "static"])
 def test_accepted_round(tmp_path, monkeypatch, capsys, mode):
+    monkeypatch.setenv("UA_QWEN4_PREWARM_TP", "1")
     monkeypatch.setenv("SGLANG_PD_SWITCH_PROFILE_DIR", str(tmp_path))
     monkeypatch.delenv("ROLLOUT_GPU_MEM_UTIL", raising=False)
     monkeypatch.setattr(
@@ -130,6 +131,7 @@ def test_accepted_round(tmp_path, monkeypatch, capsys, mode):
     for option in ["GEN_TP=2", "ROLLOUT_GPU_MEM_UTIL=0.70", "PDTFramework", "PDTAdapter", "qwen4_pdt_mode=" + mode]:
         assert option in preview
     assert ("runtime_env.env_vars.SGLANG_PD_SWITCH_PROFILE_DIR=" in preview) == (mode == "cycle")
+    assert ("engine_kwargs.sglang.pre_warm_nccl=True" in preview) == (mode == "cycle")
     s = report(tmp_path, list(reversed(list(events(mode)))), mode)
     assert not s["issues"]
     assert s["pdt"]["all_steps"]["trajectories_per_s"] == 3.2

@@ -26,6 +26,10 @@ def test_switch_profile_is_explicit_and_stage_specific(monkeypatch, tmp_path):
     cmd = a5.docker_command(args, tmp_path)
     assert "SGLANG_PD_SWITCH_PROFILE_DIR=/results/switch-profiles" in cmd
     assert "UA_QWEN4_PDT_RESHARD=1" in cmd and flag not in cmd
+    assert "UA_QWEN4_PREWARM_TP=1" not in cmd
+    args.prewarm_tp = True
+    assert "UA_QWEN4_PREWARM_TP=1" in a5.docker_command(args, tmp_path)
+    args.prewarm_tp = False
     args.reshard = False
     args.stage = "pd-swap"
     with pytest.raises(ValueError, match="requires pd-rebalance"):

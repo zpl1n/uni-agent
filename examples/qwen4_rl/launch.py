@@ -139,6 +139,8 @@ def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None):
                 f"{rollout}.free_cache_engine=True",
                 "actor_rollout_ref.actor.ppo_epochs=1",
             ]
+        if pd_switch == "cycle" and os.getenv("UA_QWEN4_PREWARM_TP") == "1":
+            args.append(f"++{rollout}.engine_kwargs.sglang.pre_warm_nccl=True")
         if pd_switch == "cycle" and os.environ.get("SGLANG_PD_SWITCH_PROFILE_DIR"):
             args.append(
                 "++ray_kwargs.ray_init.runtime_env.env_vars.SGLANG_PD_SWITCH_PROFILE_DIR="

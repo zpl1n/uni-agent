@@ -52,6 +52,9 @@ def devices():
 def docker_command(args, result):
     live = not args.stage.startswith("check-")
     reshard = getattr(args, "reshard", False)
+    prewarm_tp = getattr(args, "prewarm_tp", False)
+    if prewarm_tp and args.stage != "pd-train-cycle":
+        raise ValueError("--prewarm-tp requires pd-train-cycle")
     profile_switch = getattr(args, "profile_switch", False)
     if profile_switch and args.stage not in {"pd-rebalance", "pd-train-cycle"}:
         raise ValueError("--profile-switch requires pd-rebalance or pd-train-cycle")
@@ -84,6 +87,8 @@ def docker_command(args, result):
         "-v",
         "/etc/ascend_install.info:/etc/ascend_install.info:ro",
     ]
+    if prewarm_tp:
+        cmd.extend(["-e", "UA_QWEN4_PREWARM_TP=1"])
     if profile_switch:
         if args.stage == "pd-train-cycle":
             cmd.extend(["-e", "SGLANG_PD_SWITCH_PROFILE_DIR=/results/switch-profiles"])
@@ -130,6 +135,7 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, default=WORKSPACE)
     parser.add_argument("--steps", type=int, default=2, help="synchronous GRPO updates for training stages")
+    parser.add_argument("--prewarm-tp", action="store_true", help="Run a TP collective at rollout startup")
     parser.add_argument("--profile-switch", action="store_true", help="Profile three TP2 PD round trips or each in-step PDT change")
     parser.add_argument("--reshard", action="store_true", help="Verify the final PDT update across TP4 and two TP2 engines")
     parser.add_argument("--watch-until", type=datetime.fromisoformat, help="run when idle until this ISO time")
@@ -138,6 +144,8 @@ def main():
     )
     parser.add_argument("--image", required=True, help="trusted image with a Bash entrypoint and backend dependencies")
     args = parser.parse_args()
+    if args.prewarm_tp and args.stage != "pd-train-cycle":
+        parser.error("--prewarm-tp requires pd-train-cycle")
     if args.profile_switch and args.stage not in {"pd-rebalance", "pd-train-cycle"}:
         parser.error("--profile-switch requires pd-rebalance or pd-train-cycle")
     if args.reshard and args.stage != "pd-train-cycle":
