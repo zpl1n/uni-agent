@@ -107,7 +107,7 @@ def supervisor(tmp_path, monkeypatch):
     for key in ("P_PID", "WEXITED", "WNOHANG", "WNOWAIT"):
         monkeypatch.setattr(pd.os, key, 1, raising=False)
     monkeypatch.setattr(pd.os, "waitid", Mock(return_value=None), raising=False)
-    monkeypatch.setattr(pd, "time", SimpleNamespace(sleep=Mock(), monotonic=Mock(side_effect=range(100))))
+    monkeypatch.setattr(pd, "time", SimpleNamespace(sleep=Mock(), monotonic=Mock(side_effect=range(100)), perf_counter_ns=Mock(side_effect=range(100))))
     monkeypatch.setenv("MC_FORCE_TCP", "true")
     monkeypatch.setattr(pd, "inputs", lambda args: ([10, 11], {"num_hidden_layers": 2, "num_experts_per_tok": 1}))
     names = {}
@@ -289,6 +289,21 @@ def test_switches_round_trip_without_restarting_children(monkeypatch, supervisor
         assert [c[0] for c in calls] == [True, False] * 2
         assert pd.subprocess.Popen.call_count == 4
     assert len(list(tmp_path.glob("*/result-*.json"))) == len(pairs)
+
+
+def test_profile_switch_boundaries(monkeypatch, tmp_path):
+    monkeypatch.setattr(pd, "check_alive", Mock())
+    monkeypatch.setattr(pd, "wait_ready", Mock())
+    reply = dict(success=True, old_role="decode", new_role="prefill")
+    monkeypatch.setattr(pd, "switch_request", Mock(return_value=reply))
+    monkeypatch.setattr(pd.time, "perf_counter_ns", Mock(side_effect=[10, 21, 55, 62]))
+    samples = []
+    elapsed = pd.switch_roles(
+        {"flex": Mock(pid=88)}, {"flex": {"role": "decode"}}, {"flex": "prefill"}, tmp_path, 1, 20, timings=samples
+    )
+    assert elapsed == 52 / 1e9
+    assert samples == [dict(epoch=1, old_role="decode", new_role="prefill",
+                            start_ns=10, prepare_end_ns=21, commit_end_ns=55, end_ns=62)]
 
 
 def test_switch_rejection_fails_closed(monkeypatch, tmp_path):

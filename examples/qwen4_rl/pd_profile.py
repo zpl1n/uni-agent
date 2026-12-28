@@ -1,0 +1,130 @@
+"""Attribute a single flex instance's switch latency on a shared host clock."""
+
+import json
+import math
+from collections import Counter, defaultdict
+from pathlib import Path
+
+
+def _ns(item, key):
+    value = item.get(key)
+    if type(value) is not int or value < 0:
+        raise ValueError(f"Invalid {key} in PD profile")
+    return value
+
+
+def _direction(item):
+    old, new = item.get("old_role"), item.get("new_role")
+    if {old, new} != {"prefill", "decode"}:
+        raise ValueError("Invalid PD role transition")
+    return f"{old}->{new}"
+
+
+def _validate(record, tp):
+    if record.get("success") is not True or type(record.get("prepare")) is not bool:
+        raise ValueError("Failed or unclassified rank operation")
+    if _ns(record, "rank") >= tp or not _ns(record, "pid"):
+        raise ValueError("Invalid TP rank or PID")
+    duration = _ns(record, "end_ns") - _ns(record, "start_ns")
+    functions, counters = record.get("functions"), record.get("counters")
+    if duration <= 0 or not isinstance(functions, dict) or not isinstance(counters, dict):
+        raise ValueError("Incomplete PD function profile")
+    for name, stats in functions.items():
+        if not _ns(stats, "calls") or not _ns(stats, "self_ns") <= _ns(stats, "total_ns") <= duration:
+            raise ValueError(f"Invalid timing of {name}")
+    if sum(stats["self_ns"] for stats in functions.values()) != duration:
+        raise ValueError("Exclusive function times do not cover the rank interval")
+    if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in counters.values()):
+        raise ValueError("Invalid PD counter")
+
+
+def _aggregate(rows):
+    """Mean times and counts, including zeros when a function did not run."""
+    elapsed = Counter()
+    functions = defaultdict(Counter)
+    counters = Counter()
+    for row in rows:
+        start, prepared = row["start_ns"], row["prepare_end_ns"]
+        committed, end = row["commit_end_ns"], row["end_ns"]
+        critical = row["ranks"][row["critical_rank"]]
+        # Rank intervals overlap. Only the last finisher is charged to wall time.
+        elapsed.update(
+            wall_s=end - start,
+            prepare_s=prepared - start,
+            health_s=end - committed,
+            commit_s=committed - prepared,
+            commit_outer_s=(critical["start_ns"] - prepared) + (committed - critical["end_ns"]),
+        )
+        for name, stats in critical["functions"].items():
+            functions[name].update(stats)
+        counters.update(critical["counters"])
+    n = len(rows)
+    return {
+        "samples": n,
+        **{key: value / n / 1e9 for key, value in elapsed.items()},
+        "counters": {name: value / n for name, value in counters.items()},
+        "functions": {
+            name: {
+                "self_s": stats["self_ns"] / n / 1e9,
+                "total_s": stats["total_ns"] / n / 1e9,
+                "calls": stats["calls"] / n,
+                "self_pct": 100 * stats["self_ns"] / elapsed["wall_s"],
+            }
+            for name, stats in sorted(functions.items(), key=lambda pair: -pair[1]["self_ns"])
+        },
+    }
+
+
+def summarize(directory: Path, epochs: list[dict], tp: int) -> dict:
+    """Join scheduler calls to non-overlapping controller windows using perf_counter_ns.
+
+    Raw rank records retain nanoseconds. The per-direction shares are ratios of sums,
+    with the entire controller latency (including readiness checks) as denominator.
+    """
+    if type(tp) is not int or tp < 1 or not epochs:
+        raise ValueError("Expected a TP group and at least one switch")
+    rows, directions, pids = [], defaultdict(list), {}
+    previous = None
+    for epoch in epochs:
+        index = _ns(epoch, "epoch")
+        start, prepared = _ns(epoch, "start_ns"), _ns(epoch, "prepare_end_ns")
+        committed, end = _ns(epoch, "commit_end_ns"), _ns(epoch, "end_ns")
+        if not start < prepared < committed <= end:
+            raise ValueError(f"Invalid controller clock at epoch {index}")
+        if previous and (
+            start < previous["end_ns"] or index != previous["epoch"] + 1 or epoch["old_role"] != previous["new_role"]
+        ):
+            raise ValueError("Overlapping or discontinuous switch sequence")
+        row = {**epoch, "direction": _direction(epoch), "prepares": [], "ranks": [None] * tp}
+        rows.append(row)
+        directions[row["direction"]].append(row)
+        previous = row
+
+    for path in sorted(directory.glob("*.json")):
+        record = json.loads(path.read_text(encoding="utf-8"))
+        _validate(record, tp)
+        rank, pid = record["rank"], record["pid"]
+        if pids.setdefault(rank, pid) != pid or len(set(pids.values())) != len(pids):
+            raise ValueError("TP worker identity changed or aliased")
+        start, end = record["start_ns"], record["end_ns"]
+        row = next((r for r in rows if r["start_ns"] <= start and end <= r["commit_end_ns"]), None)
+        if row is None or row["direction"] != _direction(record):
+            raise ValueError(f"Unmatched PD rank profile {path.name}")
+        if record["prepare"]:
+            # Tokenizer managers may issue additional preflights inside a commit.
+            row["prepares"].append(record)
+        elif start < row["prepare_end_ns"] or row["ranks"][rank] is not None:
+            raise ValueError(f"Early or duplicate commit at epoch {row['epoch']} rank {rank}")
+        else:
+            row["ranks"][rank] = record
+
+    for row in rows:
+        ranks = row["ranks"]
+        prepared = {r["rank"] for r in row["prepares"] if r["end_ns"] <= row["prepare_end_ns"]}
+        if None in ranks or len(prepared) != tp:
+            raise ValueError(f"Incomplete TP coverage at epoch {row['epoch']}")
+        if any(r["end_ns"] > ranks[r["rank"]]["start_ns"] for r in row["prepares"]):
+            raise ValueError("Preflight overlaps or follows its rank's commit")
+        row["critical_rank"] = max(range(tp), key=lambda rank: ranks[rank]["end_ns"])
+        row.update(_aggregate([row]))
+    return {"tp": tp, "epochs": rows, "directions": {name: _aggregate(group) for name, group in directions.items()}}

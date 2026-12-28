@@ -52,6 +52,9 @@ def devices():
 def docker_command(args, result):
     live = not args.stage.startswith("check-")
     reshard = getattr(args, "reshard", False)
+    profile_switch = getattr(args, "profile_switch", False)
+    if profile_switch and args.stage != "pd-rebalance":
+        raise ValueError("--profile-switch requires pd-rebalance")
     if reshard and args.stage != "pd-train-cycle":
         raise ValueError("--reshard requires pd-train-cycle")
     cmd = [
@@ -81,6 +84,8 @@ def docker_command(args, result):
         "-v",
         "/etc/ascend_install.info:/etc/ascend_install.info:ro",
     ]
+    if profile_switch:
+        cmd.extend(["-e", "UA_QWEN4_PROFILE_SWITCH=1"])
     if reshard:
         cmd.extend(["-e", "UA_QWEN4_PDT_RESHARD=1"])
     if args.stage in {"pd-swap", "pd-rebalance"} and getattr(args, "reference_dir", None):
@@ -122,6 +127,7 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, default=WORKSPACE)
     parser.add_argument("--steps", type=int, default=2, help="synchronous GRPO updates for training stages")
+    parser.add_argument("--profile-switch", action="store_true", help="Profile three TP2 PD rebalance round trips")
     parser.add_argument("--reshard", action="store_true", help="Verify the final PDT update across TP4 and two TP2 engines")
     parser.add_argument("--watch-until", type=datetime.fromisoformat, help="run when idle until this ISO time")
     parser.add_argument(
@@ -129,6 +135,8 @@ def main():
     )
     parser.add_argument("--image", required=True, help="trusted image with a Bash entrypoint and backend dependencies")
     args = parser.parse_args()
+    if args.profile_switch and args.stage != "pd-rebalance":
+        parser.error("--profile-switch requires pd-rebalance")
     if args.reshard and args.stage != "pd-train-cycle":
         parser.error("--reshard requires pd-train-cycle")
     if args.stage in {"pd-train-swap", "pd-train-rebalance"} and args.steps < 2:

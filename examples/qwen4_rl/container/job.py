@@ -87,6 +87,8 @@ def main(stage, steps=2, *, kernel_arch="3510"):
                 "--tokens",
                 "1",
                 "16",
+                *(["--profile-switch", "--switch-cycles", "3"]
+                  if stage == "pd-rebalance" and os.getenv("UA_QWEN4_PROFILE_SWITCH") == "1" else []),
                 *(["--switch-mode", stage[3:], "--max-logprob-diff", "0.0001"]
                   if stage in {"pd-swap", "pd-rebalance"} else []),
             )

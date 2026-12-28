@@ -67,7 +67,7 @@ python3 examples/qwen4_rl/launch.py --dry-run --pd --smoke-dir "$SMOKE_DIR" --pd
 - 独立推理从 [pd_service.py](pd_service.py) 的 `switch_roles()` 发起预检和提交。每个实例使用独立的临时管理密钥，管理请求走本机 `/pd_role_switch`。切换结束后，`verify_topology()` 对每一对 P、D 单独发请求。
 - 训练从 [launch.py](launch.py) 的 `--pd-switch` 进入。[sglang_pd_replica.py](https://github.com/zpl1n/verl/blob/0049d3b9df8ce55072b6fab8db597bdec2ba85e8/verl/workers/rollout/sglang/sglang_pd_replica.py) 为每个实例分配独立的 Bootstrap 端口。每个物理实例对应固定的权重刷新通道。
 - [PDRouteTable](https://github.com/zpl1n/verl/blob/0049d3b9df8ce55072b6fab8db597bdec2ba85e8/verl/workers/rollout/sglang/utils/pd_switch.py) 在新权重版本的第一个请求到来时检查在途请求数，由 [async_sglang_server.py](https://github.com/zpl1n/verl/blob/0049d3b9df8ce55072b6fab8db597bdec2ba85e8/verl/workers/rollout/sglang/async_sglang_server.py) 核对所有实例的版本和角色，直接调用 SGLang 的 `pd_role_switch()`。全部提交成功后更新路由表，按当前 P 的端口派发请求。若预检或提交失败，拒绝继续派发。
-- SGLang 的 [handle_pd_role_switch()](https://github.com/zpl1n/sglang/blob/cfa7f0171c681d076dd26a0b232cf800f358be12/python/sglang/srt/disaggregation/role_switch.py) 已实现角色切换。新增的 NPU 分支在显式关闭 Decode 计算图时跳过图内存检查和捕获，保持 eager 执行。
+- SGLang 的 [handle_pd_role_switch()](https://github.com/zpl1n/sglang/blob/a3f0b2c11cf90353d7a8d0dcd0b30a9e293aa8e9/python/sglang/srt/disaggregation/role_switch.py) 已实现角色切换。新增的 NPU 分支在显式关闭 Decode 计算图时跳过图内存检查和捕获，保持 eager 执行。
 - [sglang_rollout.py](https://github.com/zpl1n/verl/blob/0049d3b9df8ce55072b6fab8db597bdec2ba85e8/verl/workers/rollout/sglang/sglang_rollout.py) 记录物理实例编号和已确认的权重版本。[verify.py](container/verify.py) 核对每个版本的实际请求配对、完成数、权重发布、R3 回放和训练指标。FSDP-Turbo 的权重更新接口保持不变。
 
 ### Qwen4-35B-A3B 单机实测
@@ -158,8 +158,8 @@ python -m examples.qwen4_rl.tp_reshard_smoke \
   --scratch-dir "$SCRATCH" --report tp-engines.json
 ```
 
-- SGLang 的 [快照接口](https://github.com/zpl1n/sglang/blob/cfa7f0171c681d076dd26a0b232cf800f358be12/python/sglang/srt/weight_sync/qwen4_snapshot.py) 只用于独占、空闲的 BF16 实例，要求纯 TP、相同模型配置和显式权重版本。通过 `Engine.collective_rpc("qwen4_tp_snapshot", action="export", path=..., version=...)` 将运行时参数和 PLE 缓冲区按 rank 写成 safetensors。使用新目录，每个实例独占一个目录，所有 rank 完成后才允许消费。
-- 恢复时传 `action="restore"`。TP2 读取一个 TP4 目录，TP4 还要传入第二个 TP2 目录 `replica_path`，两个副本逐位一致才可合并。[分片逻辑](https://github.com/zpl1n/sglang/blob/cfa7f0171c681d076dd26a0b232cf800f358be12/python/sglang/srt/weight_sync/qwen4_reshard.py) 分别处理带门控的 Q、KV 副本、GDN、MoE、视觉塔、词表及复制参数。目标用原有存储写入并读回，刷新归一化与卷积缓存。
+- SGLang 的 [快照接口](https://github.com/zpl1n/sglang/blob/a3f0b2c11cf90353d7a8d0dcd0b30a9e293aa8e9/python/sglang/srt/weight_sync/qwen4_snapshot.py) 只用于独占、空闲的 BF16 实例，要求纯 TP、相同模型配置和显式权重版本。通过 `Engine.collective_rpc("qwen4_tp_snapshot", action="export", path=..., version=...)` 将运行时参数和 PLE 缓冲区按 rank 写成 safetensors。使用新目录，每个实例独占一个目录，所有 rank 完成后才允许消费。
+- 恢复时传 `action="restore"`。TP2 读取一个 TP4 目录，TP4 还要传入第二个 TP2 目录 `replica_path`，两个副本逐位一致才可合并。[分片逻辑](https://github.com/zpl1n/sglang/blob/a3f0b2c11cf90353d7a8d0dcd0b30a9e293aa8e9/python/sglang/srt/weight_sync/qwen4_reshard.py) 分别处理带门控的 Q、KV 副本、GDN、MoE、视觉塔、词表及复制参数。目标用原有存储写入并读回，刷新归一化与卷积缓存。
 - 验收使用 `verify_reference=True`。新实例先从相同 checkpoint 独立加载参考权重，再逐项对比从源快照计算出的分片，写入后逐位读回，比较恢复前后及同 TP 实例的贪心 token。任一 rank 出错就放弃该目标实例，所有阶段都通过才写成功报告。真实训练版本若已偏离初始 checkpoint，应以对应版本为参考。
 
 ### 验证一次 PDT 更新后的权重
@@ -175,6 +175,14 @@ python examples/qwen4_rl/container/a5.py pd-train-cycle --steps 1 \
 2. 训练进程退出后，单独重建实例。先检查两份 TP2 逐位一致并恢复为 TP4。每个 rank 均须有文字层投影与预载基座不同。随后 TP4 → 双 TP2 → TP4，每个 TP2 与对应训练快照比较，最终 TP4 与首次恢复出的 TP4 比较。所有写入都要读回，推理输出按相同 TP 比较。这个实验不在线调整进程组。
 3. `verification.json` 汇总原有的轨迹、R3 和权重发布验收，另核对两个槽的导出版本、耗时以及 `reshard.json` 的四个阶段。原始快照使用容器私有共享内存，结束时清理。该选项将共享内存上限设为 640 GiB，使用前确认主机有足够可用内存。
 
+## PD 切换的函数级计时
+
+在 `container/a5.py pd-rebalance` 命令上加 `--profile-switch`，保留原有的模型、工作目录和空闲监控参数。先运行同 TP 的非 PD 参考，再让三个 TP2 实例做三次 `1P2D → 2P1D → 1P2D` 往返。每次切换前后的探针继续校验采样、logprob 和路由。仅切换角色的实例接收 `SGLANG_PD_SWITCH_PROFILE_DIR`。直接运行 `pd_service.py` 时使用 `--switch-mode rebalance --profile-switch --switch-cycles 3`。
+
+在本次服务日志目录查看 `switch-profile.json`。按方向统计切换墙钟、预检、提交和健康检查。函数的 `self_pct` 取每次最后完成提交的 rank 的独占时间之和除以同方向切换总时间。子调用已经扣除，不叠加并行 rank，也不累加父子函数的 `total_s`。`commit_outer_s` 包含调度线程调用前后的等待。各 rank 原始记录在 `switch-profiles/`，控制器时间窗在 `switch-epochs.json`。
+
+`engine.batch_deregister` 和 `engine.batch_register` 统计主机调用耗时。`reregister_bytes` 只计同一次切换里先成功注销又以相同地址和长度注册的区域。地址不落盘，地址相同也不能证明底层分配仍然有效。服务探针完成后才开始计时，结果不包含在途请求排空、训练和权重刷新。
+
 ## 源码准备
 
 Uni-Agent 维护任务、Gateway、训练入口和端到端验收。[sources.lock.json](sources.lock.json) 按完整 Git 提交锁定两个独立仓库，分支名仅用于首次获取代码。两份源码与 `uni-agent` 目录同级。
@@ -182,7 +190,7 @@ Uni-Agent 维护任务、Gateway、训练入口和端到端验收。[sources.loc
 | 工作目录 | 锁定提交 | 维护范围 |
 | --- | --- | --- |
 | `../verl-qwen4` | [zpl1n/verl · 0049d3b9](https://github.com/zpl1n/verl/commit/0049d3b9df8ce55072b6fab8db597bdec2ba85e8) | NPU PD 调度、按版本切换角色、R3、权重同步和 MoE 统计 |
-| `../sglang` | [zpl1n/sglang · cfa7f017](https://github.com/zpl1n/sglang/commit/cfa7f0171c681d076dd26a0b232cf800f358be12) | Qwen4 BF16 权重重分片、Ascend GDN 精度与 Decode 计算图切换 |
+| `../sglang` | [zpl1n/sglang · a3f0b2c1](https://github.com/zpl1n/sglang/commit/a3f0b2c11cf90353d7a8d0dcd0b30a9e293aa8e9) | Qwen4 BF16 权重重分片、Ascend GDN 精度与 Decode 计算图切换 |
 
 从 Uni-Agent 根目录执行下列命令，在空的同级目录中准备依赖。已有本地修改的工作树应先保存改动。vLLM 对照可省略 SGLang。训练使用独立的 `verl-qwen4`，仓库原有的 `verl` 子模块继续用于兼容性回归。
 
@@ -193,7 +201,7 @@ git -C ../verl-qwen4 checkout --detach 0049d3b9df8ce55072b6fab8db597bdec2ba85e8
 git -C ../verl-qwen4 submodule update --init recipe
 
 git clone --branch "$branch" --single-branch https://github.com/zpl1n/sglang.git ../sglang
-git -C ../sglang checkout --detach cfa7f0171c681d076dd26a0b232cf800f358be12
+git -C ../sglang checkout --detach a3f0b2c11cf90353d7a8d0dcd0b30a9e293aa8e9
 ```
 
 训练还需在 `../FSDPTurbo` 准备 [Ascend/FSDPTurbo](https://gitcode.com/Ascend/FSDPTurbo) 的 `c39973e8d6ed9090dccdd2c4e11a66eee53f7fae` 版本。运行 `--check-sources` 会核对源码目录、远端 URL 和提交号。可以保留上游 `origin`，将 fork 添加为另一个远端。检查过程只读，`modified` 表示有本地改动。
@@ -265,16 +273,16 @@ python3 examples/qwen4_rl/launch.py --run --backend sglang \
 
 ## SGLang PD 与两代 NPU 的缺口
 
-在 [锁定版本的 SGLang](https://github.com/zpl1n/sglang/tree/cfa7f0171c681d076dd26a0b232cf800f358be12/python/sglang/srt) 下沿 `python/sglang/srt` 跟踪。P 和 D 使用同一组 bootstrap host、port 和随机 room。KV、模型运行状态、首 token 元数据和 RL 路由有不同的传输路径，必须分别校验。
+在 [锁定版本的 SGLang](https://github.com/zpl1n/sglang/tree/a3f0b2c11cf90353d7a8d0dcd0b30a9e293aa8e9/python/sglang/srt) 下沿 `python/sglang/srt` 跟踪。P 和 D 使用同一组 bootstrap host、port 和随机 room。KV、模型运行状态、首 token 元数据和 RL 路由有不同的传输路径，必须分别校验。
 
 | 对象 | 代码位置 | 检查方法 |
 | --- | --- | --- |
 | KV 页及跨请求状态 | `mem_cache/static_kv_storage.py::_static_state_entries`、`mem_cache/memory_pool.py::_iter_transfer_state_entries`、`disaggregation/utils.py::setup_state_kv_args` | 比较 P/D 的层与 buffer 顺序、页大小、dtype、条目数。`MAMBA` 覆盖 GDN 和 PLE 所需的历史状态。每个请求的卷积、n-gram 历史与训练时冻结的词表权重分开验证。 |
 | QSA 未完成压缩的状态 | `mem_cache/qsa_kv_pool.py::get_qsa_pending_state_buf_infos`、`disaggregation/decode.py::state_transfer_payloads` | `QSA_PENDING` 保存请求对应的 K 和 RoPE 位置环形缓冲，覆盖压缩边界前后及部分尾块。 |
 | QSA 已压缩状态 | `get_qsa_compressed_state_buf_infos`、`disaggregation/mooncake/conn.py::maybe_send_extra` | `QSA_COMPRESSED` 按 KV 页索引。两类 QSA 都要求索引精确匹配，不允许静默截短或按普通 K/V 对半分。 |
-| 首 token 和采样元数据 | `disaggregation/prefill.py::_send_kv`、`disaggregation/decode.py::_commit_transfer_to_req` | 比较短答、长答和首 token 即结束的采样 ID、logprob。专家路由另走 P/D 返回值，参考 [SGLang 路由测试](https://github.com/zpl1n/sglang/blob/cfa7f0171c681d076dd26a0b232cf800f358be12/test/registered/unit/disaggregation/test_pd_decode_routed_experts.py)。 |
+| 首 token 和采样元数据 | `disaggregation/prefill.py::_send_kv`、`disaggregation/decode.py::_commit_transfer_to_req` | 比较短答、长答和首 token 即结束的采样 ID、logprob。专家路由另走 P/D 返回值，参考 [SGLang 路由测试](https://github.com/zpl1n/sglang/blob/a3f0b2c11cf90353d7a8d0dcd0b30a9e293aa8e9/test/registered/unit/disaggregation/test_pd_decode_routed_experts.py)。 |
 
-[SGLang PD 文档](https://github.com/zpl1n/sglang/blob/cfa7f0171c681d076dd26a0b232cf800f358be12/docs/docs/advanced_features/pd_disaggregation.mdx) 描述了两种设备可用的传输组件。下列两种 MemFabric 配置仍需分别实测。公开模型推理和通用 NPU PD 用例不能证明 Qwen4 多轮 RL 正确。
+[SGLang PD 文档](https://github.com/zpl1n/sglang/blob/a3f0b2c11cf90353d7a8d0dcd0b30a9e293aa8e9/docs/docs/advanced_features/pd_disaggregation.mdx) 描述了两种设备可用的传输组件。下列两种 MemFabric 配置仍需分别实测。公开模型推理和通用 NPU PD 用例不能证明 Qwen4 多轮 RL 正确。
 
 | 环境 | 首轮通信选择 | 待补齐的证据 |
 | --- | --- | --- |

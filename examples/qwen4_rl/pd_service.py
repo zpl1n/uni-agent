@@ -269,10 +269,11 @@ def switch_request(service, target, prepare, timeout):
     return result
 
 
-def switch_roles(children, services, changes, directory, epoch, timeout):
+def switch_roles(children, services, changes, directory, epoch, timeout, *, timings=None):
     # Only called between completed paired probes. Preflight all participants
     # before the first mutation. On any failure the supervisor closes this run.
-    started = time.monotonic()
+    started = time.perf_counter_ns()
+    boundaries = []
     for prepare in (True, False):
         for slot, target in changes.items():
             check_alive(children)
@@ -282,8 +283,17 @@ def switch_roles(children, services, changes, directory, epoch, timeout):
                 print(json.dumps(event), file=log)
             if not prepare:
                 services[slot]["role"] = target
+        boundaries.append(time.perf_counter_ns())
     wait_ready(children, services, timeout)
-    return time.monotonic() - started
+    ended = time.perf_counter_ns()
+    if timings is not None:
+        # Only rebalance profiles a single flex process. Paired probes have
+        # completed before the timer starts, so no active-request drain here.
+        timings.append(dict(
+            epoch=epoch, old_role=reply["old_role"], new_role=reply["new_role"],
+            start_ns=started, prepare_end_ns=boundaries[0], commit_end_ns=boundaries[1], end_ns=ended,
+        ))
+    return (ended - started) / 1e9
 
 
 def verify_topology(args, children, services, directory, ids, text, references, epoch, elapsed):
@@ -382,6 +392,12 @@ def run(args):
         # SGLang reads this environment variable without a secret in argv.
         for slot in slots(args)[1:]:
             services[slot]["env"]["SGLANG_ADMIN_API_KEY"] = secrets.token_urlsafe(32)
+    timings = None
+    if getattr(args, "profile_switch", False):
+        timings = []
+        profiles = directory / "switch-profiles"
+        profiles.mkdir(mode=0o700)
+        services["flex"]["env"]["SGLANG_PD_SWITCH_PROFILE_DIR"] = str(profiles)
     with running(services, slots(args)[1:], directory, args.startup_timeout) as children:
         verify_topology(args, children, services, directory, ids, text, references, 0, 0)
         if args.switch_mode:
@@ -389,8 +405,16 @@ def run(args):
             opposite = {"prefill": "decode", "decode": "prefill"}
             for epoch in range(1, 2 * args.switch_cycles + 1):
                 changes = {slot: opposite[services[slot]["role"]] for slot in moving}
-                elapsed = switch_roles(children, services, changes, directory, epoch, args.timeout)
+                elapsed = switch_roles(children, services, changes, directory, epoch, args.timeout, timings=timings)
                 verify_topology(args, children, services, directory, ids, text, references, epoch, elapsed)
+    if timings is not None:
+        if __package__:
+            from .pd_profile import summarize
+        else:
+            from pd_profile import summarize
+        (directory / "switch-epochs.json").write_text(json.dumps(timings, indent=2), encoding="utf-8")
+        report = summarize(profiles, timings, tp=2)
+        (directory / "switch-profile.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
 def main(argv=None):
@@ -403,6 +427,7 @@ def main(argv=None):
         "--switch-mode", choices=("swap", "rebalance"), help="swap two TP4 roles or rebalance three TP2 instances"
     )
     parser.add_argument("--switch-cycles", type=int, default=1, help="number of round trips")
+    parser.add_argument("--profile-switch", action="store_true", help="Collect function timings for the flex TP2 ranks")
     parser.add_argument("--sglang-root", type=Path, default=Path(__file__).resolve().parents[3] / "sglang")
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--input-ids", type=Path, required=True, help="JSON array of text token IDs")
@@ -418,6 +443,8 @@ def main(argv=None):
     parser.add_argument("--timeout", default=300, type=int, help="timeout per /generate request")
     parser.add_argument("--max-logprob-diff", type=float, help="fail if exceeded, otherwise report only")
     args = parser.parse_args(argv)
+    if args.profile_switch and (args.switch_mode != "rebalance" or args.reference_only):
+        parser.error("--profile-switch requires --switch-mode rebalance")
     if args.mem_fraction_static is not None and not 0 < args.mem_fraction_static < 1:
         parser.error("--mem-fraction-static must be between 0 and 1")
     if min(*args.tokens, args.context_length, args.timeout, args.startup_timeout) < 1:

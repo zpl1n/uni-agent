@@ -14,6 +14,18 @@ from examples.qwen4_rl.container.verify import verify
 pytestmark = [pytest.mark.cpu, pytest.mark.level0]
 
 
+def test_switch_profile_is_explicit_and_rebalance_only(monkeypatch, tmp_path):
+    monkeypatch.setattr(a5, "devices", lambda: ["--device", "/dev/davinci0"])
+    args = SimpleNamespace(stage="pd-rebalance", workspace="/wk", model="/weights", steps=2)
+    flag = "UA_QWEN4_PROFILE_SWITCH=1"
+    assert flag not in a5.docker_command(args, tmp_path)
+    args.profile_switch = True
+    assert flag in a5.docker_command(args, tmp_path)
+    args.stage = "pd-swap"
+    with pytest.raises(ValueError, match="requires pd-rebalance"):
+        a5.docker_command(args, tmp_path)
+
+
 def _idle():
     return "\n".join(f"| {i} | Ascend950DT | OK | 380.2 |\n| No running processes found in NPU {i} |" for i in range(8))
 
