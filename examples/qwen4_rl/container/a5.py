@@ -61,6 +61,9 @@ def docker_command(args, result):
     if prewarm_tp and args.stage != "pd-train-cycle":
         raise ValueError("--prewarm-tp requires pd-train-cycle")
     profile_switch = getattr(args, "profile_switch", False)
+    reuse = getattr(args, "reuse_mooncake", False)
+    if reuse and (not profile_switch or args.stage != "pd-rebalance"):
+        raise ValueError("--reuse-mooncake requires pd-rebalance --profile-switch")
     if profile_switch and args.stage not in {"pd-rebalance", "pd-train-cycle"}:
         raise ValueError("--profile-switch requires pd-rebalance or pd-train-cycle")
     if reshard and args.stage != "pd-train-cycle":
@@ -94,6 +97,8 @@ def docker_command(args, result):
     ]
     if rollout_hccl_default:
         cmd.extend(["-e", "UA_QWEN4_ROLLOUT_HCCL_DEFAULT=1"])
+    if reuse:
+        cmd.extend(["-e", "SGLANG_PD_MOONCAKE_REUSE=1"])
     if diagnose_tp:
         cmd.extend(["-e", "SGLANG_NPU_TP_DIAGNOSTICS=1", "-e", "ASCEND_PROCESS_LOG_PATH=/results/plog"])
     if sync_ipc:
@@ -152,6 +157,9 @@ def main():
     )
     parser.add_argument("--sync-ipc", action="store_true", help="Keep IPC storage alive through NPU copy completion")
     parser.add_argument("--prewarm-tp", action="store_true", help="Run a TP collective at rollout startup")
+    parser.add_argument(
+        "--reuse-mooncake", action="store_true", help="Require local registration reuse on each profiled TP2 switch"
+    )
     parser.add_argument("--profile-switch", action="store_true", help="Profile three TP2 PD round trips or each in-step PDT change")
     parser.add_argument("--reshard", action="store_true", help="Verify the final PDT update across TP4 and two TP2 engines")
     parser.add_argument("--watch-until", type=datetime.fromisoformat, help="run when idle until this ISO time")
@@ -164,6 +172,8 @@ def main():
         parser.error("--diagnose-tp, --sync-ipc and --rollout-hccl-default require pd-train-cycle")
     if args.prewarm_tp and args.stage != "pd-train-cycle":
         parser.error("--prewarm-tp requires pd-train-cycle")
+    if args.reuse_mooncake and (args.stage != "pd-rebalance" or not args.profile_switch):
+        parser.error("--reuse-mooncake requires pd-rebalance --profile-switch")
     if args.profile_switch and args.stage not in {"pd-rebalance", "pd-train-cycle"}:
         parser.error("--profile-switch requires pd-rebalance or pd-train-cycle")
     if args.reshard and args.stage != "pd-train-cycle":

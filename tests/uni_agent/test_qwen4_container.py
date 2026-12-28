@@ -14,6 +14,19 @@ from examples.qwen4_rl.container.verify import verify
 pytestmark = [pytest.mark.cpu, pytest.mark.level0]
 
 
+def test_mooncake_reuse_requires_independent_tp2_profile(monkeypatch, tmp_path):
+    monkeypatch.setattr(a5, "devices", lambda: ["--device", "/dev/davinci0"])
+    args = SimpleNamespace(stage="pd-rebalance", workspace="/wk", model="/weights", steps=2, profile_switch=True)
+    flag = "SGLANG_PD_MOONCAKE_REUSE=1"
+    assert flag not in a5.docker_command(args, tmp_path)
+    args.reuse_mooncake = True
+    cmd = a5.docker_command(args, tmp_path)
+    assert flag in cmd and "UA_QWEN4_PROFILE_SWITCH=1" in cmd
+    for args.stage, args.profile_switch in [("pd-rebalance", False), ("pd-train-cycle", True)]:
+        with pytest.raises(ValueError, match="--reuse-mooncake"):
+            a5.docker_command(args, tmp_path)
+
+
 def test_switch_profile_is_explicit_and_stage_specific(monkeypatch, tmp_path):
     monkeypatch.setattr(a5, "devices", lambda: ["--device", "/dev/davinci0"])
     args = SimpleNamespace(stage="pd-rebalance", workspace="/wk", model="/weights", steps=2, image="example:latest")

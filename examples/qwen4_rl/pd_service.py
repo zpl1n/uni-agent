@@ -27,6 +27,7 @@ else:
 LOOPBACK = "127.0.0.1"
 DEVICES = "0,1,2,3,4,5,6,7"
 ROLES = ("reference", "prefill", "decode")
+REUSE_ENV = "SGLANG_PD_MOONCAKE_REUSE"
 
 
 def tent_config(host):
@@ -134,6 +135,8 @@ def plan(args, directory):
             )
             if args.switch_mode:
                 cmd.append("--enable-pd-role-switch")
+            if slot == "flex" and getattr(args, "profile_switch", False) and os.getenv(REUSE_ENV) == "1":
+                env[REUSE_ENV] = "1"
         services[slot] = {
             "cmd": cmd,
             "env": env,
@@ -219,6 +222,9 @@ def running(services, roles, directory, timeout):
         for role in roles:
             service = services[role]
             env = {**os.environ, **service["env"]}
+            # A controller-level opt-in must not reach the reference or the two fixed roles.
+            if REUSE_ENV not in service["env"]:
+                env.pop(REUSE_ENV, None)
             if os.getenv("PYTHONPATH"):
                 env["PYTHONPATH"] += os.pathsep + os.environ["PYTHONPATH"]
             for key in ("MC_FORCE_TCP", "MF_DATA_OP_TYPE", "SGLANG_MF_SPLIT_PROTOCOLS", "MOONCAKE_PROTOCOL"):
@@ -416,8 +422,13 @@ def run(args):
             from .pd_profile import summarize
         else:
             from pd_profile import summarize
-        report = summarize(profiles, timings, tp=2)
+        reuse = services["flex"]["env"].get(REUSE_ENV) == "1"
+        report = summarize(profiles, timings, tp=2, expect_reuse=reuse)
         (directory / "switch-profile.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        if reuse:
+            print(json.dumps({"reuse": report["reuse"]}), flush=True)
+            if report["reuse"]["issues"]:
+                raise ValueError("Mooncake reuse verification failed: " + "; ".join(report["reuse"]["issues"]))
 
 
 def main(argv=None):
@@ -448,6 +459,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.profile_switch and (args.switch_mode != "rebalance" or args.reference_only):
         parser.error("--profile-switch requires --switch-mode rebalance")
+    if os.getenv(REUSE_ENV) == "1" and not args.profile_switch:
+        parser.error(f"{REUSE_ENV}=1 requires --profile-switch")
     if args.mem_fraction_static is not None and not 0 < args.mem_fraction_static < 1:
         parser.error("--mem-fraction-static must be between 0 and 1")
     if min(*args.tokens, args.context_length, args.timeout, args.startup_timeout) < 1:

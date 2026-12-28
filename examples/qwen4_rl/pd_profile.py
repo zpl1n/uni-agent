@@ -81,7 +81,70 @@ def _aggregate(rows):
     }
 
 
-def summarize(directory: Path, epochs: list[dict], tp: int) -> dict:
+def _reuse_summary(rows):
+    """Count physical regions across all rank commits, independently of critical-rank timings."""
+    issues, reasons = [], Counter()
+    hits = regions = size = commits = fallbacks = 0
+    registers = deregisters = 0
+    for row in rows:
+        for record in row["prepares"] + row["ranks"]:
+            label = f"epoch {row['epoch']} rank {record['rank']}"
+            functions, counters = record["functions"], record["counters"]
+            added = functions.get("engine.batch_register", {}).get("calls", 0)
+            removed = functions.get("engine.batch_deregister", {}).get("calls", 0)
+            registers += added
+            deregisters += removed
+            touched = (
+                added
+                or removed
+                or any(
+                    counters.get(f"{op}_{metric}")
+                    for op in ("register", "deregister", "reregister")
+                    for metric in ("regions", "bytes", "failures")
+                )
+            )
+            if counters.get("join_timeouts"):
+                issues.append(f"{label}: worker join timed out")
+            if record["prepare"]:
+                if touched or any(counters.get(k) for k in ("registration_reused", "reuse_regions", "reuse_bytes")):
+                    issues.append(f"{label}: preflight changed registrations")
+                continue
+
+            commits += 1
+            reused = counters.get("registration_reused")
+            fallback = {
+                key.removeprefix("reuse_fallback_"): count
+                for key, count in counters.items()
+                if key.startswith("reuse_fallback_") and count
+            }
+            if type(reused) is not int or reused not in (0, 1):
+                issues.append(f"{label}: missing or invalid registration_reused")
+            elif not reused:
+                fallbacks += 1
+                reasons.update(fallback or {"unknown": 1})
+                issues.append(f"{label}: registration fallback ({', '.join(fallback) or 'unknown'})")
+            elif touched or fallback or counters.get("engine_reused") != 1:
+                issues.append(f"{label}: conflicting registration or engine reuse evidence")
+            elif any(type(counters.get(k)) is not int or counters[k] <= 0 for k in ("reuse_regions", "reuse_bytes")):
+                issues.append(f"{label}: missing or invalid reuse size")
+            else:
+                hits += 1
+                regions += counters["reuse_regions"]
+                size += counters["reuse_bytes"]
+    return dict(
+        rank_commits=commits,
+        hits=hits,
+        fallbacks=fallbacks,
+        fallback_reasons=dict(reasons),
+        reuse_regions=regions,
+        reuse_bytes=size,
+        batch_register_calls=registers,
+        batch_deregister_calls=deregisters,
+        issues=issues,
+    )
+
+
+def summarize(directory: Path, epochs: list[dict], tp: int, *, expect_reuse=False) -> dict:
     """Join scheduler calls to non-overlapping controller windows using perf_counter_ns.
 
     Raw rank records retain nanoseconds. The per-direction shares are ratios of sums,
@@ -140,7 +203,16 @@ def summarize(directory: Path, epochs: list[dict], tp: int) -> dict:
         if "version" not in row and last > row["end_ns"]:
             raise ValueError("Readiness completed before TP commit")
         row.update(_aggregate([row]))
-    return {"tp": tp, "epochs": rows, "directions": {name: _aggregate(group) for name, group in directions.items()}}
+    report = {"tp": tp, "epochs": rows, "directions": {name: _aggregate(group) for name, group in directions.items()}}
+    if expect_reuse:
+        if tp != 2:
+            raise ValueError("Mooncake registration reuse requires TP2")
+        report["reuse"] = _reuse_summary(rows)
+        # Keep zero-call timings directly comparable to the unoptimized control.
+        for summary in [*rows, *report["directions"].values()]:
+            for name in ("engine.batch_register", "engine.batch_deregister"):
+                summary["functions"].setdefault(name, dict(self_s=0, total_s=0, calls=0, self_pct=0))
+    return report
 
 
 def summarize_training(directory: Path, log: Path, steps: int) -> dict:

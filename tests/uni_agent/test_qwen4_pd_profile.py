@@ -1,9 +1,12 @@
 """Controller and TP scheduler clocks for in-place PD role changes."""
 
 import json
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
+from examples.qwen4_rl import pd_service
 from examples.qwen4_rl.pd_profile import summarize, summarize_training
 
 pytestmark = [pytest.mark.cpu, pytest.mark.level0]
@@ -199,3 +202,120 @@ def test_training_cycle_rejects_bad_traces(tmp_path, original, replacement):
     log.write_text(_cycle_trace(tmp_path, 1) + "\n" + _cycle_trace(tmp_path, 2).replace(original, replacement))
     with pytest.raises(ValueError):
         summarize_training(tmp_path, log, 1)
+
+
+def _reused_switch(directory, index=1):
+    controller = _switch(directory, index)
+    for rank in (0, 1):
+        path = directory / f"{index}-worker{rank}.json"
+        record = json.loads(path.read_text())
+        functions = record["functions"]
+        functions["handle_pd_role_switch"]["self_ns"] += functions.pop("engine.batch_register")["self_ns"]
+        record["counters"] = dict(
+            engine_reused=1, registration_reused=1, reuse_regions=113, reuse_bytes=1000 + rank, register_bytes=0
+        )
+        path.write_text(json.dumps(record))
+    return controller
+
+
+def test_reuse_counts_both_ranks_and_includes_zero_call_timings(tmp_path):
+    epochs = [_reused_switch(tmp_path, i) for i in range(1, 7)]
+    report = summarize(tmp_path, epochs, 2, expect_reuse=True)
+    assert report["reuse"] == dict(
+        rank_commits=12,
+        hits=12,
+        fallbacks=0,
+        fallback_reasons={},
+        reuse_regions=12 * 113,
+        reuse_bytes=6 * 2001,
+        batch_register_calls=0,
+        batch_deregister_calls=0,
+        issues=[],
+    )
+    for row in [*report["epochs"], *report["directions"].values()]:
+        for name in ("engine.batch_register", "engine.batch_deregister"):
+            assert row["functions"][name] == dict(self_s=0, total_s=0, calls=0, self_pct=0)
+    assert "reuse" not in summarize(tmp_path, epochs, 2)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "engine.batch_register",
+        "engine.batch_deregister",
+        "register_bytes",
+        "reuse_bytes",
+        "engine_reused",
+        "preflight",
+        "missing",
+        "reuse_fallback_layout",
+        "join_timeouts",
+    ],
+)
+def test_reuse_cannot_hide_missing_or_contradictory_rank_evidence(tmp_path, case):
+    epoch = _reused_switch(tmp_path)
+    path = tmp_path / ("1-ready0.json" if case == "preflight" else "1-worker0.json")
+    record = json.loads(path.read_text())
+    if case.startswith("engine."):
+        record["functions"][case] = dict(calls=1, total_ns=0, self_ns=0)
+    elif case == "missing":
+        record["counters"].pop("registration_reused")
+    elif case == "preflight":
+        record["counters"]["deregister_regions"] = 1
+    else:
+        record["counters"][case] = int(case in ("register_bytes", "reuse_fallback_layout", "join_timeouts"))
+    path.write_text(json.dumps(record))
+    report = summarize(tmp_path, [epoch], 2, expect_reuse=True)
+    assert report["epochs"][0]["critical_rank"] == 1
+    assert "epoch 1 rank 0" in report["reuse"]["issues"][0]
+
+
+def test_reuse_opt_in_targets_only_the_profiled_flex_service(monkeypatch, capsys):
+    argv = ["--model", "m", "--input-ids", "i", "--rpc-host", "192.0.2.10", "--switch-mode", "rebalance"]
+    monkeypatch.setenv(pd_service.REUSE_ENV, "1")
+    with pytest.raises(SystemExit):
+        pd_service.main(argv)
+    pd_service.main([*argv, "--profile-switch"])
+    services = json.loads(capsys.readouterr().out)["services"]
+    for role, service in services.items():
+        assert service["env"].get(pd_service.REUSE_ENV) == ("1" if role == "flex" else None)
+
+
+def test_reuse_fallback_saves_evidence_before_rejecting_run(tmp_path, monkeypatch):
+    def switch(children, services, changes, directory, epoch, timeout, *, timings):
+        profiles = directory / "switch-profiles"
+        timings.append(_reused_switch(profiles, epoch))
+        if epoch == 2:
+            path = profiles / "2-worker0.json"
+            record = json.loads(path.read_text())
+            record["counters"] = dict(registration_reused=0, reuse_fallback_layout=1)
+            path.write_text(json.dumps(record))
+        return 0
+
+    monkeypatch.setenv(pd_service.REUSE_ENV, "1")
+    monkeypatch.setattr(pd_service, "inputs", lambda args: ([1], {}))
+    monkeypatch.setattr(pd_service, "reference_outputs", lambda *args: {})
+    monkeypatch.setattr(pd_service, "running", lambda *args: nullcontext({}))
+    monkeypatch.setattr(pd_service, "verify_topology", lambda *args: None)
+    monkeypatch.setattr(pd_service, "switch_roles", switch)
+    args = SimpleNamespace(
+        log_dir=tmp_path,
+        sglang_root=tmp_path,
+        model=tmp_path,
+        rpc_host="192.0.2.10",
+        base_port=30000,
+        bootstrap_port=8998,
+        context_length=4096,
+        reference_only=False,
+        profile_switch=True,
+        switch_mode="rebalance",
+        switch_cycles=1,
+        timeout=1,
+        startup_timeout=1,
+    )
+    with pytest.raises(ValueError, match="Mooncake reuse verification failed"):
+        pd_service.run(args)
+    report = json.loads(next(tmp_path.glob("*/switch-profile.json")).read_text())
+    assert report["reuse"]["hits"] == 3
+    assert report["reuse"]["fallbacks"] == 1
+    assert report["reuse"]["fallback_reasons"] == {"layout": 1}

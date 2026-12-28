@@ -1,6 +1,19 @@
 # Qwen4 在 PD 切换时复用 Mooncake 内存注册
 
-建议先让**同一 TP rank 在同一权重版本内保留整批本地内存注册**。每次 P ↔ D 仍重建角色队列、线程和对端连接。只有两种角色使用相同且仍然有效的底层分配时才允许交接。以下为设计方案，尚未实现或测得加速比。
+SGLang 已提供默认关闭的实验开关，在同一权重版本、同一设备的 Qwen4 TP2 实例上交接整批本地注册。角色队列、线程、索引分配器和对端连接仍会重建。只有各 rank 都确认传输已排空且底层分配有效才允许交接。以下性能数据来自未启用复用的基线。
+
+## 独立服务对照
+
+使用锁定的 SGLang 版本，在相同环境分别运行两条命令。八张卡需要全部健康且空闲。两组均运行三个 TP2 实例，只有变更角色的实例会收到 `SGLANG_PD_MOONCAKE_REUSE=1`。参考服务和固定 P、D 实例保持原配置。
+
+```bash
+python3 examples/qwen4_rl/container/a5.py pd-rebalance --workspace "$WORKSPACE" --model "$MODEL" --profile-switch --run
+python3 examples/qwen4_rl/container/a5.py pd-rebalance --workspace "$WORKSPACE" --model "$MODEL" --profile-switch --reuse-mooncake --run
+```
+
+在各自结果目录的 `pd/qwen4-pd-*/switch-profile.json` 检查两方向耗时。复用组还需核对 `reuse`。三次往返应得到 12 份 rank 提交，`hits=12`，`fallbacks=0`，`batch_register_calls=0`，`batch_deregister_calls=0`，`issues` 为空。调用次数只统计角色切换，初始注册和最终退出不计。复用区域数与字节数按所有提交累加，不能用作单卡常驻容量。仅检查零调用无法证明复用，报告还要求明确命中、真实非零字节和同一个传输引擎。回退会保留报告并拒绝本轮性能验收。
+
+两次运行都应完成 28 组配对请求、通过路由和 logprob 检查，且退出码为零。先对照函数时间和切换总耗时，再单独评估 RL。这个独立验证入口不启用训练侧复用。
 
 ## 为什么先做注册复用
 
@@ -31,9 +44,9 @@
 
 SGLang 路径均相对 `python/sglang/srt/`。首版增加默认关闭的开关，只在固定 TP2、无在途请求、同一进程和设备、无额外 staging 或临时注册的 Mooncake 路径启用。
 
-1. **由调度器持有内存。** 在 `managers/scheduler.py::Scheduler.init_disaggregation` 中为 Qwen4 预留 `max(2 * max_running_requests, 2 * req_to_token_pool.size)` 行 `MetadataBuffers`。P 和 D 仍各按原容量创建 `ReqToMetadataIdxAllocator`，不扩大并发上限。保留 KV 池、状态池、元数据张量及其底层存储的强引用。记录分配代次，释放、重映射或替换分配时递增。仅强持有 Python 对象无法防止内存卸载。
+1. **由调度器持有内存。** 在 `managers/scheduler.py::Scheduler.init_disaggregation` 中为 Qwen4 预留 `max(2 * max_running_requests, 2 * req_to_token_pool.size)` 行 `MetadataBuffers`。P 和 D 仍各按原容量创建 `ReqToMetadataIdxAllocator`，不扩大并发上限。保留 KV 池、状态池、元数据张量及其底层存储的强引用。每次冷注册创建新的 `_Lease`，注销即失效。静态池在交接前重新查询 KV 和 STATE 的实际区域，避免沿用失效的缓存。
 2. **按实际分配校验整批注册。** 从 `disaggregation/prefill.py::PrefillBootstrapQueue._init_kv_manager` 和 `disaggregation/decode.py::DecodePreallocQueue._init_kv_manager` 取得新角色的 KV、AUX、STATE 清单。用 `disaggregation/mooncake/buffers.py` 的 `MooncakeBufferKey(kind, index, sub)` 逐项匹配引擎、会话、物理设备、存储所有者、分配代次、地址、长度、行跨度和数据布局。先校验数组长度与状态类型顺序，再调用 `BufferKeys.pair`，防止 `zip` 截短。按现有规则跳过零长区域并保留多个键共享同一分配的关系。AUX 的注册描述中设备为 `-1`，但 `disaggregation/utils.py::metadata_buffer_device` 在 NPU 上返回 `npu`，必须检查实际张量设备。
-3. **一次交接整个 Transport。** 修改 `disaggregation/role_switch.py::handle_pd_role_switch` 与 `teardown_disaggregation`，把原来无条件释放的元数据及 `MooncakeTransport` 暂存到调度器。旧 `disaggregation/mooncake/conn.py::MooncakeKVManager.teardown` 在安全排空后转移唯一所有权，保留其他清理。新 manager 在 `register_buffer_to_engine` 前接收并核验，成功时跳过两次底层 API。只允许旧 manager、调度器、新 manager 中的一方负责关闭注册。避免用进程全局的地址表跨实例查找。
+3. **一次交接整个 Transport。** 修改 `disaggregation/role_switch.py::handle_pd_role_switch` 与 `teardown_disaggregation`，把原来无条件释放的元数据及 `MooncakeTransport` 暂存到调度器。旧 `disaggregation/mooncake/conn.py::MooncakeKVManager.teardown` 在安全排空后转移唯一所有权，保留其他清理。`disaggregation/mooncake/registration_reuse.py` 将新 manager 的注册延迟到重建完成。各 rank 使用 TP 的 CPU 通信组交换校验结果，全部命中才接管原 transport。只允许旧 manager、调度器、新 manager 中的一方负责关闭注册。避免用进程全局的地址表跨实例查找。
 4. **重置内容并更新对端。** 旧写入全部完成后原地重置 AUX，不分配新张量。按构造时的初值清零，包括 `bootstrap_room` 和可选的 `kv_checksum`，若存在 DSA 索引则恢复为 `-1`。保留原有前缀缓存释放流程。新建请求状态、对端注册表、套接字和工作线程。保留 `disaggregation/common/conn.py` 的 `rank_generation` 和 `CommonKVReceiver._setup_bootstrap_infos` 复查逻辑，即使端口重用也须在代次变化时重新发送对端 KV 参数。
 
 `disaggregation/mooncake/transport.py::register_all` 指出 MemFabric 只在同一批次合并相互重叠的 2 MiB 对齐范围。直接保留 103 个区域并单独重登 10 个小区域可能导致跨批重叠。第一版只做整批命中或整批重建。将来若要按组复用，需按设备把每个区间起点向下、终点向上对齐至 2 MiB，对新旧区间求重叠连通分量，验证引擎支持后再按整组处理。
@@ -56,8 +69,8 @@ SGLang 路径均相对 `python/sglang/srt/`。首版增加默认关闭的开关�
 所有 rank 确认注册和新角色均就绪后，控制器恢复派发
 ```
 
-- **排空条件。** 保留 `is_fully_idle()`、`PD_HELD` 和 PD 队列检查。当前 `shutdown(wait=False)` 与限时 `Thread.join` 不保证所有任务退出。跟踪未完成的传输与执行器任务，并确认远端已停止写入。`disaggregation/transport/base.py` 允许传输报告 `FAILED` 后继续访问内存一段时间。工作线程超时、传输结果不确定时，禁止交接或提前释放存储。
-- **失败处理。** 现有 `MooncakeTransport.deregister` 在调用引擎前移除键，`teardown` 会记录并吞掉部分异常。复用路径应在引擎确认成功后才提交注册表变更。当前 `distributed/device_communicators/mooncake_transfer_engine.py::batch_register` 对地址重叠仅记日志，需为复用路径提供严格结果检查。注销返回非零、部分注册失败或各 rank 无法确认结果时，标记实例不可用，保留底层分配至安全清理。进入集体操作前统一各 rank 的错误状态，防止某个 rank 提前退出而其余 rank 挂起。
+- **排空条件。** 保留 `is_fully_idle()`、`PD_HELD` 和 PD 队列检查。复用路径先停止并检查工作线程，再限时等待执行器完成。跟踪未完成的传输与执行器任务，并确认远端已停止写入。`disaggregation/transport/base.py` 允许传输报告 `FAILED` 后继续访问内存一段时间。工作线程超时、传输结果不确定时，禁止交接或提前释放存储。
+- **失败处理。** 复用路径在引擎确认成功后才提交注册表变更，`batch_register_strict` 遇到重叠或失败会报错。注销返回非零、部分注册失败或各 rank 无法确认结果时，标记实例不可用，保留底层分配至安全清理。进入集体操作前统一各 rank 的错误状态，防止某个 rank 提前退出而其余 rank 挂起。
 - **路由与训练。** `CommonKVManager.__init__` 可能提前向 bootstrap 发布新路由。提交期间保持入口关闭，收到全组就绪确认后才放行。verl 的 `verl/workers/rollout/sglang/utils/pd_switch.py::PDRouteTable` 继续按权重版本排空与调度，保留 `enter_train` 检查。进入 Train 时，沿 `async_sglang_server.py::SGLangHttpServer.sleep` 和 SGLang 的 `managers/scheduler_components/weight_updater.py::release_memory_occupation` 完整注销、同步设备，再暂停 KV 内存。恢复时重新获取地址与布局，完整注册后再开放推理。有 `weight_updater.offload_tags`、权重更新或 TP 重建时禁止交接。即使开启 `SGLANG_NPU_KEEP_KV_RESIDENT`，也保留训练边界的注销与重新注册。
 
 ## 验收与后续优化
