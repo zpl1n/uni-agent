@@ -127,7 +127,12 @@ def plan(args, directory, *, fast_lane_layout=None):
             # prompt at a time, while keeping concurrent decode on both TP2s.
             cmd.extend(("--prefill-max-requests", "1", "--disable-overlap-schedule"))
             env["SGLANG_NPU_QSA_BATCH_INVARIANT"] = "1"
-        if role != "reference":
+        state_dir = getattr(args, "state_dir", None)
+        if state_dir is not None:
+            if fast_lane_layout != "dual" or getattr(args, "native_batching", False):
+                raise ValueError("State handoff requires the isolated dual layout")
+            env.update(SGLANG_QWEN4_HANDOFF_DIR=str(state_dir), SGLANG_QWEN4_HANDOFF_SLOT=slot)
+        if role != "reference" or state_dir is not None:
             env.update(
                 SGLANG_HOST_IP=args.rpc_host,
                 SGLANG_MOONCAKE_TRANSFER_ENGINE="te",
@@ -140,6 +145,7 @@ def plan(args, directory, *, fast_lane_layout=None):
                 # Use the rank's physical ID in the full 0..7 namespace.
                 ASCEND_NPU_PHY_ID="-1",
             )
+        if role != "reference":
             cmd.extend(
                 [
                     "--disaggregation-mode",

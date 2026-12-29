@@ -8,9 +8,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 if __package__:
-    from . import fast_lane_client, longtail_report, longtail_workload, pd_service
+    from . import fast_lane_client, fast_lane_study, longtail_report, longtail_workload, pd_service
 else:
     import fast_lane_client
+    import fast_lane_study
     import longtail_report
     import longtail_workload
     import pd_service
@@ -128,11 +129,19 @@ def run(args):
         raise ValueError("Workload must contain prompts on both sides of the routing threshold")
     args.output.mkdir(parents=True, exist_ok=False)
     write_rows(args.output / "requests.jsonl", workload)
-    if not dual:
+    transfer = getattr(args, "state_transfer", False)
+    if transfer:
+        args.state_dir = args.output / "handoff"
+        args.state_dir.mkdir(mode=0o700)
+    if not dual or transfer:
         args.rpc_host = args.rpc_host or socket.gethostbyname(socket.gethostname())
         tent = pd_service.tent_config(args.rpc_host)
         (args.output / "tent.json").write_text(json.dumps(tent), encoding="utf-8")
     services = pd_service.plan(args, args.output, fast_lane_layout=args.layout)
+    if transfer:
+        for service in services.values():
+            service["cmd"].extend(["--sampling-defaults", "openai", "--weight-version", args.policy_version])
+            service["env"]["SGLANG_QWEN4_TRANSFER_CHECKSUM"] = "1"
     info = {
         "layout": args.layout,
         "stable_decode": dual and not getattr(args, "native_batching", False),
@@ -155,6 +164,22 @@ def run(args):
         # prompts with tiny budgets so no warmup samples enter the comparison.
         warm = [dict(row, max_new_tokens=4) for row in workload]
         measure(args, services, warm, "warmup", "rules")
+        if transfer:
+            report = fast_lane_study.handoffs(
+                args.output,
+                {key: service["url"] for key, service in services.items()},
+                workload,
+                config["text_config"],
+                timeout=args.timeout,
+                recovery="state_transfer",
+                policy_version=args.policy_version,
+                state_dir=args.state_dir,
+            )
+            stats = report["cross"]
+            if not stats["cases"] or stats["committed"] != stats["cases"]:
+                raise RuntimeError("State handoff failed parity or receipt validation")
+            print("State handoffs", stats, flush=True)
+            return
         for i in range(args.pairs):
             pair = {}
             order = ("baseline", "rules") if i % 2 == 0 else ("rules", "baseline")
@@ -186,6 +211,9 @@ def main(argv=None):
         help="Use the original dual-engine batching and GBSA schedules as a control",
     )
     parser.add_argument("--pairs", type=int, default=2, help="Alternate baseline-first and rules-first pairs")
+    parser.add_argument("--state-transfer", action="store_true", help="Run TP2 state handoffs instead of paired timing")
+    parser.add_argument("--policy-version", help="Immutable checkpoint label for both state transfer engines")
+    parser.add_argument("--mf-protocol", choices=["device_urma", "device_sdma"], default="device_urma")
     parser.add_argument("--rpc-host")
     parser.add_argument("--startup-timeout", type=int, default=1800)
     parser.add_argument("--timeout", type=int, default=300)
@@ -196,9 +224,16 @@ def main(argv=None):
         bootstrap_port=8998,
         context_length=4096,
         mem_fraction_static=0.70,
-        mf_protocol="device_urma",
     )
     args = parser.parse_args(argv)
+    if args.state_transfer and (
+        args.layout != "dual"
+        or args.native_batching
+        or args.workload
+        or not args.policy_version
+        or args.policy_version.strip() in ("", "None", "default")
+    ):
+        parser.error("State transfer requires strict dual batching, the built-in workload and --policy-version")
     if args.native_batching and args.layout != "dual":
         parser.error("--native-batching only applies to --layout dual")
     if not 1 <= args.fast_concurrency < args.concurrency:

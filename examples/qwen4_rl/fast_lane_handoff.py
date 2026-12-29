@@ -1,8 +1,7 @@
 """Check a greedy, fixed-boundary handoff between two mixed SGLang engines.
 
-The source finishes a bounded request. The destination either prefills the
-concatenated prefix or replays the source tokens in decode from the original
-prompt. Both paths transfer token IDs and leave KV pages on the source.
+The destination can prefill the prefix, replay it in Decode, or restore
+both ranks' KV and recurrent state and consume only the pending token.
 """
 
 import hashlib
@@ -14,6 +13,7 @@ import threading
 import time
 from concurrent.futures import Future
 from copy import deepcopy
+from pathlib import Path
 
 if __package__:
     from . import probe_pd
@@ -71,13 +71,14 @@ def _account_relay(report):
     reference, source, target = (stages[name] for name in ("reference", "source", "target"))
     prompts = source["prompt_tokens"] + target["prompt_tokens"]
     outputs = source["output_tokens"] + target["output_tokens"]
+    forwards = source["forward_tokens"] + target["forward_tokens"]
     report.update(
         relay_prompt_tokens=prompts,
         relay_output_tokens=outputs,
-        relay_forward_tokens=prompts + outputs - 2,
+        relay_forward_tokens=forwards,
         extra_prompt_tokens=prompts - reference["prompt_tokens"],
         extra_output_tokens=outputs - reference["output_tokens"],
-        extra_forward_tokens=prompts + outputs - 2 - reference["forward_tokens"],
+        extra_forward_tokens=forwards - reference["forward_tokens"],
         extra_uncached_forward_tokens=None,
     )
     if all("uncached_forward_tokens" in stage for stage in stages.values()):
@@ -125,6 +126,55 @@ def _compare(report, reference, head, tail, row_bytes, topk, tolerance):
     report.update(output_ids=ids, output_logprobs=lp, committed=True, success=True)
 
 
+def _await_ranks(root, nonce, kind, timeout):
+    end = time.monotonic() + timeout
+    records = []
+    for rank in range(2):
+        path = root / f"{nonce}.{rank}.{kind}.json"
+        while not path.exists():
+            if (root / f"{nonce}.{rank}.failed.json").exists():
+                raise ValueError("State transfer failed on a TP rank")
+            if time.monotonic() >= end:
+                raise ValueError(f"Missing TP rank {rank} {kind} receipt")
+            time.sleep(0.005)
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if record["id"] != nonce or record["rank"] != rank:
+            raise ValueError("Mismatched transfer receipt")
+        records.append(record)
+    return records
+
+
+def _verify_state(report, ready, acks):
+    source, target = (report["stages"][key] for key in ("source", "target"))
+    for record, ack in zip(ready, acks, strict=True):
+        if (
+            ack["source_rid"] != source["rid"]
+            or bool(record["transport"].get("sha256")) != ack["checksum_verified"]
+            or ack["target_rid"] != target["rid"]
+            or ack["source"] != source["lane"]
+            or ack["target"] != target["lane"]
+            or ack["version"] != report["policy_version"]
+            or ack["committed_tokens"] != source["forward_tokens"]
+            or ack["prefill_steps"] != 0
+            or ack["decode_steps"] != target["requested_tokens"]
+            or not 0 < ack["nbytes"] == record["transport"]["nbytes"]
+        ):
+            raise ValueError("Invalid Decode-only state handoff")
+    report.update(
+        transfer_bytes=sum(x["nbytes"] for x in acks),
+        transfer_ms=max(x["transfer_ms"] for x in acks),
+        export_ms=max(x["export_ms"] for x in acks),
+        import_ms=max(x["import_ms"] for x in acks),
+        checksum_verified=all(x["checksum_verified"] for x in acks),
+        restored_tokens=source["forward_tokens"],
+        target_prefill_steps=0,
+        target_decode_steps=target["requested_tokens"],
+        acknowledged_ranks=len(acks),
+    )
+    target["forward_tokens"] = target["uncached_forward_tokens"] = target["requested_tokens"]
+    _account_relay(report)
+
+
 def run_handoff(
     regular_url,
     fast_url,
@@ -140,6 +190,7 @@ def run_handoff(
     timeout=300.0,
     max_logprob_diff=1e-5,
     ledger=None,
+    state_dir=None,
 ):
     """Run a full reference on the source and compare it with a two-segment run.
 
@@ -163,8 +214,15 @@ def run_handoff(
     source, target = direction.split("_to_")
     if type(tokens) is not int or type(split) is not int or not 0 < split < tokens:
         raise ValueError("Expected 0 < split < tokens")
-    if recovery not in ("prefill", "decode_replay"):
-        raise ValueError("Expected recovery='prefill' or 'decode_replay'")
+    if recovery not in ("prefill", "decode_replay", "state_transfer"):
+        raise ValueError("Expected recovery prefill, decode_replay or state_transfer")
+    transfer = recovery == "state_transfer"
+    if transfer:
+        if source == target or _version(policy_version) in (None, "None") or state_dir is None:
+            raise ValueError("State transfer requires separate engines, a version and a receipt directory")
+        state_dir = Path(state_dir)
+        if not state_dir.is_dir():
+            raise ValueError("State directory missing")
     replay = recovery == "decode_replay"
     if replay and split > 256:
         raise ValueError("decode_replay supports at most 256 source tokens")
@@ -184,6 +242,8 @@ def run_handoff(
     prompt = ids.copy()
     pinned = _version(policy_version)
     identity = [urls, prompt, layers, topk, tokens, split, direction, recovery, pinned, max_logprob_diff]
+    if transfer:
+        identity.append(str(state_dir.resolve()))
     fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).digest()
 
     def run():
@@ -222,6 +282,9 @@ def run_handoff(
             payload = probe_pd.payload_for(inputs, budget)
             if replay_prefix is not None:
                 payload["sampling_params"]["custom_params"] = {"qwen4_replay_prefix": replay_prefix.copy()}
+            if transfer and name != "reference":
+                op = "export" if name == "source" else "resume"
+                payload["sampling_params"]["custom_params"] = {"qwen4_handoff": dict(id=nonce, op=op, version=pinned)}
             rid = f"{nonce}-{name}"
             payload.update(rid=rid, routed_experts_start_len=start_row)
             stage = stages[name] = dict(
@@ -299,6 +362,9 @@ def run_handoff(
             reference = segment(phase, source, prompt, tokens)
             phase = "source"
             head = segment(phase, source, prompt, split)
+            if transfer:
+                phase = "export"
+                ready = _await_ranks(state_dir, nonce, "ready", timeout)
             phase = "target"
             if replay:
                 tail = segment(phase, target, prompt, tokens, replay_prefix=head[0])
@@ -307,6 +373,9 @@ def run_handoff(
                 # The source sampled its last token but never forwarded it. Its
                 # expert row belongs to the target's first generation step.
                 tail = segment(phase, target, prefix, tokens - split, start_row=len(prefix) - 1)
+            if transfer:
+                phase = "ack"
+                _verify_state(report, ready, _await_ranks(state_dir, nonce, "ack", timeout))
             phase = "compare"
             report["version_verified"] = stages["reference"]["weight_version"] is not None
             _compare(report, reference, head, tail, row_bytes, topk, max_logprob_diff)

@@ -324,3 +324,89 @@ def test_invalid_boundary_is_local(engine, split):
     with pytest.raises(ValueError, match="split"):
         run(split=split)
     assert not engine
+
+
+@pytest.mark.parametrize("fault", [None, "version", "prefill", "decode", "rank", "missing", "failed"])
+def test_native_handoff_requires_two_decode_receipts(tmp_path, engine, monkeypatch, fault):
+    original = relay.probe_pd.generate
+
+    def serve(url, payload, timeout):
+        result = original(url, payload, timeout)
+        custom = payload["sampling_params"].get("custom_params")
+        if not custom:
+            return result
+        item = custom["qwen4_handoff"]
+        assert item["version"] == "w42"
+        nonce = item["id"]
+        assert payload["rid"].startswith(nonce)
+        for rank in range(2):
+            root = tmp_path / f"{nonce}.{rank}"
+            doc = dict(id=nonce, rank=rank)
+            if item["op"] == "export":
+                doc.update(transport={"nbytes": 512, "sha256": "verified"})
+                (tmp_path / f"{root.name}.ready.json").write_text(json.dumps(doc))
+                continue
+            assert item["op"] == "resume" and payload["routed_experts_start_len"] == 4
+            doc.update(
+                source_rid=nonce + "-source",
+                checksum_verified=True,
+                target_rid=nonce + "-target",
+                version="w42",
+                source="regular",
+                target="fast",
+                committed_tokens=4,
+                prefill_steps=0,
+                decode_steps=4,
+                nbytes=512,
+                transfer_ms=1,
+                export_ms=2,
+                import_ms=3,
+            )
+            if rank == 1 and fault:
+                if fault == "failed":
+                    (tmp_path / f"{root.name}.failed.json").write_text("{}")
+                    continue
+                if fault == "missing":
+                    continue
+                doc.update(
+                    {
+                        "version": {"version": "w41"},
+                        "prefill": {"prefill_steps": 1},
+                        "decode": {"decode_steps": 5},
+                        "rank": {"rank": 0},
+                    }[fault]
+                )
+            (tmp_path / f"{root.name}.ack.json").write_text(json.dumps(doc))
+        return result
+
+    monkeypatch.setattr(relay.probe_pd, "generate", serve)
+    opts = dict(
+        recovery="state_transfer",
+        state_dir=tmp_path,
+        timeout=0.02,
+        request_id="transfer",
+        ledger=relay.HandoffLedger(),
+        policy_version="w42",
+    )
+    result = run(**opts)
+    assert run(**opts) == result
+    assert len(engine) == 3 and result["committed"] == (fault is None)
+    if fault:
+        assert result["failure_stage"] == "ack" and not result["success"]
+        return
+    assert result["extra_forward_tokens"] == 0 and result["transfer_bytes"] == 1024
+    assert result["target_prefill_steps"] == result["replay_tokens"] == 0
+    assert result["target_decode_steps"] == result["restored_tokens"] == 4
+    assert result["checksum_verified"] and result["acknowledged_ranks"] == 2
+
+
+def test_state_transfer_rejects_unsafe_configuration(tmp_path, engine):
+    for args in (
+        {},
+        {"state_dir": tmp_path},
+        {"policy_version": "0"},
+        {"policy_version": "0", "state_dir": tmp_path, "direction": "fast_to_fast"},
+    ):
+        with pytest.raises(ValueError, match="State transfer"):
+            run(recovery="state_transfer", **args)
+    assert not engine

@@ -148,3 +148,59 @@ def test_reject_mixed_windowed_configs(monkeypatch, extra):
     monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(SystemExit):
         launch.main()
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_state_transfer_uses_two_mixed_engines(tmp_path, monkeypatch, success):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe", "text_config": {"vocab_size": 32000}}))
+    (tmp_path / "model.safetensors.index.json").touch()
+    pkg = tmp_path / "python" / "sglang"
+    pkg.mkdir(parents=True)
+    (pkg / "launch_server.py").touch()
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0,1,2,3")
+    output = tmp_path / "transfer"
+    seen = []
+
+    def running(services, *args):
+        for lane in ("regular", "fast"):
+            service = services[lane]
+            env, cmd = service["env"], service["cmd"]
+            assert env["SGLANG_QWEN4_HANDOFF_SLOT"] == lane
+            assert env["SGLANG_QWEN4_HANDOFF_DIR"] == str(output / "handoff")
+            assert env["SGLANG_QWEN4_TRANSFER_CHECKSUM"] == "1"
+            assert env["MF_PROTOCOL"] == "device_sdma" and (output / "tent.json").is_file()
+            assert cmd[cmd.index("--weight-version") + 1] == "17"
+            assert "--disaggregation-mode" not in cmd and "--disable-overlap-schedule" in cmd
+        return nullcontext({})
+
+    def handoffs(directory, endpoints, workload, config, **kwargs):
+        assert set(endpoints) == {"regular", "fast"} and directory == output
+        assert kwargs["state_dir"].is_dir() and kwargs["policy_version"] == "17"
+        seen.append(kwargs["recovery"])
+        return {"cross": {"committed": 18 if success else 17, "cases": 18}}
+
+    monkeypatch.setattr(bench.pd_service, "running", running)
+    monkeypatch.setattr(bench, "measure", lambda *args: seen.append(args[-2]))
+    monkeypatch.setattr(bench.fast_lane_study, "handoffs", handoffs)
+    argv = [
+        "--layout",
+        "dual",
+        "--model",
+        str(tmp_path),
+        "--sglang-root",
+        str(tmp_path),
+        "--output",
+        str(output),
+        "--rpc-host",
+        "127.0.0.1",
+        "--mf-protocol",
+        "device_sdma",
+        "--state-transfer",
+        "--policy-version",
+        "17",
+    ]
+    with pytest.raises(SystemExit):
+        bench.main([*argv, "--native-batching"])
+    with nullcontext() if success else pytest.raises(RuntimeError, match="State handoff"):
+        bench.main(argv)
+    assert seen == ["warmup", "state_transfer"]

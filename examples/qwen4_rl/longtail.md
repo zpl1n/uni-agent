@@ -115,7 +115,7 @@ python examples/qwen4_rl/fast_lane_parity.py --fixed-prefix --transport both \
 
 ## M4　分段交接验证
 
-`--phase handoffs` 测试两种方向，每个跨实例案例都配一个原实例分段对照。默认对 64、128、256 token 的输入各生成 16 个 token，在第 1、8、15 个输出之后交接。源请求先自然完成，交接的对象是已提交的 token 前缀。两种模式都需目标重新计算状态，尚无在途 KV 或线性注意力状态传输。
+`--phase handoffs` 测试两种方向，在两种重算模式下每个跨实例案例都配一个原实例分段对照。默认对 64、128、256 token 的输入各生成 16 个 token，在第 1、8、15 个输出之后交接。源请求先自然完成，交接的对象是已提交的 token 前缀。下面两种模式要求目标重新计算状态。传输状态的验证见下节。
 
 1. `--recovery prefill` 把源输出追加到提示词，目标一次 Prefill 后只生成余下部分。
 2. `--recovery decode_replay` 要求两个服务使用锁定的 SGLang，设置 `SGLANG_ENABLE_QWEN4_REPLAY=1`、`--disable-overlap-schedule`、`--sampling-defaults openai` 及相同的显式 `--weight-version`。使用普通非投机、非 PD 的贪心采样，保持自动截断和自定义处理器关闭。目标只 Prefill 原始提示词，然后按顺序强制输出源端的前缀，随后恢复贪心生成。服务端限制前缀最多 256 个 token。
@@ -131,4 +131,22 @@ python examples/qwen4_rl/fast_lane_study.py \
 
 设提示长为 p，已生成 k 个 token。源的前 k 个 token 与 logprob 保留，目标回放的前 k 个结果丢弃。目标第 p+k−1 行 R3 对应消费源端最后一个 token，这一行必须保留。关闭缓存时每次交接额外计算 p+k−1 个前向位置。对照请求的时间单独记录，`relay_s` 计源请求开始至目标返回，`handoff_gap_s` 只计两次请求间的客户端间隔。
 
-`handoffs.jsonl` 逐例记录请求、耗时和偏差。输出 ID 与 R3 必须完全相同，logprob 最大绝对差不超过 1e-4。数值偏差作为诊断结果记录，不会使已完整执行的实验进程退出失败。检查 `handoffs.json` 内的 `pass` 和 `committed`，后者只代表本进程的去重记录，未写入训练队列。
+`handoffs.jsonl` 逐例记录请求、耗时和偏差。输出 ID 与 R3 必须完全相同，logprob 最大绝对差不超过 1e-4。两种重算模式的数值偏差作为诊断结果记录，不会使已完整执行的实验进程退出失败。检查 `handoffs.json` 内的 `pass` 和 `committed`，后者只代表本进程的去重记录，未写入训练队列。
+
+### 同权重版本下的 KV 和递归状态迁移
+
+四张 NPU 运行两个 TP2 混合实例。两端须加载相同的 Qwen4 BF16 检查点并固定权重。版本标签由调用者指定，不能用同一标签掩盖不同的权重。以下命令从 `examples/qwen4_rl` 执行，输出目录必须尚不存在。
+
+```bash
+python fast_lane_bench.py --layout dual --state-transfer --verify-isolated \
+  --model "$MODEL" --sglang-root "$SGLANG_ROOT" --output "$OUT" \
+  --policy-version "$VERSION" --mf-protocol device_sdma
+```
+
+该模式先预热，再验证两个方向的 18 次交接。每个案例都以源实例上不中断生成的结果为对照。提示长为 p、源已生成 k 个 token 时，源端只有 p+k−1 行已写入状态，最后一个 token 已采样、尚未参与前向。目标接收完整 token 历史作绑定和采样上下文，在自己的物理槽中恢复前 p+k−1 行状态，从最后一个 token 直接开始 Decode。源端与目标端各自返回的专家路由按该边界拼接。目标端无需重复计算前缀。
+
+- 每个 rank 用 Mooncake 传输 KV、QSA 压缩索引及未完成组、GDN 卷积与时序状态，以及模型启用的 PLE 状态。源端导出独立快照后可释放原请求槽。四个进程各持有 128 MiB 发送和 128 MiB 接收缓冲区。两份成功回执到齐前不得复用发送快照。
+- 服务与验证器在同一主机、同一用户下运行。私有目录用于传递端点、清单和回执，保留在本机，禁止发布。每次启动使用新目录。传输超时或恢复失败时不自动重放、不降级到 Prefill，不复用未确认的快照。
+- `handoffs.jsonl` 记录每例传输字节、两个 rank 各阶段耗时的最大值、实际目标前向次数及数值差异。校验模式对发送与接收字节做主机摘要，模型状态通过设备传输。导出含打包和传输，各项耗时不可直接相加。此模式用于正确性验证。
+- 通过条件为两份回执、目标 Prefill 和回放均为 0、Decode 步数等于剩余预算、额外前向位置为 0、输出 token 和 R3 一致，且 logprob 最大绝对差不超过 1e-4。任一案例失败会返回非零退出码。完整通过时 `handoffs.json` 中 `cross.committed` 应为 18。
+- 首版只支持相同 TP 布局、单次一个请求、空闲目标、固定边界、纯文本贪心生成。暂未处理跨版本重用、多个请求并发抢占、进程崩溃后的恢复或训练入批。
