@@ -74,15 +74,39 @@ def check_sources(workspace, *, report_status=True, backend="sglang"):
         raise ValueError("\n".join(errors))
 
 
-def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None):
+def windowed_sampler_options(window_groups, steps):
+    """Opt-in, fixed-size single-turn smoke run, independent of synchronous PDT."""
+    if not 16 <= window_groups <= 32:
+        raise ValueError("Window must contain 16 to 32 groups for a 16-group batch and one-step lag")
+    if not steps or steps < 2:
+        raise ValueError("Windowed sampling requires at least two explicit steps")
+    return [
+        "trainer.v1.trainer_mode=colocate_async",
+        f"trainer.v1.colocate_async.watermark_batches={window_groups / 16}",
+        "trainer.v1.sampler.max_off_policy_strategy=wait",
+        "trainer.v1.sampler.max_off_policy_threshold=2",
+        "++trainer.v1.sampler.custom_sampler.path=pkg://verl.trainer.ppo.v1.windowed_fifo",
+        "++trainer.v1.sampler.custom_sampler.name=WindowedFIFO",
+        f"++trainer.v1.sampler.sampler_kwargs.window_groups={window_groups}",
+        f"++trainer.v1.sampler.sampler_kwargs.total_groups={16 * steps}",
+        "++trainer.v1.sampler.sampler_kwargs.wait_timeout_s=600",
+    ]
+
+
+def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None, window_groups=None, steps=None):
     rollout = "actor_rollout_ref.rollout"
     framework = f"++{rollout}.custom.agent_framework"
     pdt = pd_switch in ("cycle", "static")
     runner = f"{framework}.agent_runners.task"
     adapter = "examples.qwen4_rl.pdt.PDTAdapter" if pdt else "uni_agent.framework.entry.AgentFrameworkRolloutAdapter"
     runner_module = "examples.qwen4_rl.smoke" if smoke else "uni_agent.framework.task_runner"
+    if window_groups is not None and (not smoke or pd or pd_switch or backend != "sglang"):
+        raise ValueError("--window-groups requires the non-PD SGLang --smoke-dir recipe")
+    mode = ["trainer.v1.trainer_mode=sync"]
+    if window_groups is not None:
+        mode = windowed_sampler_options(window_groups, steps)
     args = [
-        "trainer.v1.trainer_mode=sync",
+        *mode,
         "transfer_queue.enable=True",
         # The recipe appends the HF modules cache before Hydra resolves this.
         "++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH=${oc.env:PYTHONPATH}",
@@ -190,7 +214,8 @@ def main():
     parser.add_argument("--backend", choices=("sglang", "vllm"), default="sglang")
     parser.add_argument("--task-config", type=Path)
     parser.add_argument("--smoke-dir", type=Path, help="use task.yaml and both Parquet splits from smoke_data.py")
-    parser.add_argument("--steps", type=int, help="number of synchronous updates (default 2)")
+    parser.add_argument("--steps", type=int, help="number of updates (default 2)")
+    parser.add_argument("--window-groups", type=int, help="enable bounded, complete-group async sampling on smoke data")
     parser.add_argument("--pdt-snapshot-dir", type=Path, help="Export two TP2 replicas after the final PDT update")
     parser.add_argument("--model", type=Path, help="trusted Qwen4-35B-A3B checkpoint directory")
     parser.add_argument("--train", type=Path, help="agent training parquet")
@@ -228,15 +253,25 @@ def main():
             check_sources(workspace, report_status=not args.no_status, backend=args.backend)
         if args.check_sources:
             return
-        extra = overrides(args.backend, task, args.pd, smoke=bool(args.smoke_dir), pd_switch=args.pd_switch)
+        extra = overrides(
+            args.backend,
+            task,
+            args.pd,
+            smoke=bool(args.smoke_dir),
+            pd_switch=args.pd_switch,
+            window_groups=args.window_groups,
+            steps=args.steps,
+        )
         if args.pdt_snapshot_dir:
             destination = args.pdt_snapshot_dir.resolve()
             if args.run and (not destination.is_dir() or any(destination.iterdir())):
                 parser.error("PDT snapshots require an empty directory")
-            extra.extend([
-                f"++actor_rollout_ref.rollout.custom.qwen4_pdt_snapshot_dir={json.dumps(str(destination))}",
-                f"++actor_rollout_ref.rollout.custom.qwen4_pdt_snapshot_step={args.steps}",
-            ])
+            extra.extend(
+                [
+                    f"++actor_rollout_ref.rollout.custom.qwen4_pdt_snapshot_dir={json.dumps(str(destination))}",
+                    f"++actor_rollout_ref.rollout.custom.qwen4_pdt_snapshot_step={args.steps}",
+                ]
+            )
     except ValueError as exc:
         parser.error(str(exc))
     verl = workspace / "verl-qwen4"
@@ -303,6 +338,13 @@ def main():
             parser.error(f"Missing file {file}")
     if json.loads((args.model / "config.json").read_text(encoding="utf-8")).get("model_type") != "qwen4_moe":
         parser.error("Expected a qwen4_moe checkpoint")
+    if args.window_groups is not None:
+        import pyarrow.parquet as pq
+
+        # The default dataloader cycles at EOF, assigning fresh UIDs to reused rows.
+        required = 16 * args.steps
+        if pq.read_metadata(args.train).num_rows < required:
+            parser.error(f"Windowed sampling needs at least {required} training rows. Use --train-rows {required}.")
     child_env = {**os.environ, **env}
     if args.pd:
         child_env.pop("RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES", None)

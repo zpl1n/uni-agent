@@ -1,5 +1,7 @@
 # 在 Uni-Agent 上开发 Qwen4-35B-A3B 的 Ascend RL
 
+长尾实验请参阅[可复现负载、完整组异步采样与独立快车道](longtail.md)，包含四卡双 TP2 和八卡 1P2D 加 Fast 的运行与验收方法。
+
 本目录提供 GRPO 配置、版本检查和 SGLang PD 对照工具。首轮范围为单机、文本工具调用、BF16、冻结 Host VP 词表、R3 专家路由回放。默认用 SGLang 生成、FSDP-Turbo 训练，vLLM-Ascend 用于对照。
 
 ## 延长训练

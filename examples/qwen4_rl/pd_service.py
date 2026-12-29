@@ -54,15 +54,27 @@ def bootstrap(args, index):
     return args.bootstrap_port + (index - 1 if args.switch_mode else 0)
 
 
-def plan(args, directory):
+def plan(args, directory, *, fast_lane_layout=None):
     services = {}
-    tp = 2 if args.switch_mode == "rebalance" else 4
-    for offset, slot in enumerate(slots(args)):
-        role = "decode" if slot == "flex" else slot
+    tp = 2 if args.switch_mode == "rebalance" or fast_lane_layout else 4
+    if fast_lane_layout is None:
+        layout = [(slot, "decode" if slot == "flex" else slot, max(0, i - 1)) for i, slot in enumerate(slots(args))]
+    elif fast_lane_layout == "dual":
+        layout = [("regular", "reference", 0), ("fast", "reference", 1)]
+    elif fast_lane_layout == "pd-fast":
+        layout = [
+            ("prefill", "prefill", 0),
+            ("decode", "decode", 1),
+            ("decode2", "decode", 2),
+            ("fast", "reference", 3),
+        ]
+    else:
+        raise ValueError(f"Unsupported service layout {fast_lane_layout!r}")
+    for offset, (slot, role, device_group) in enumerate(layout):
         name = f"{directory.name}-{slot}"
         port = args.base_port + offset
         env = {
-            "ASCEND_RT_VISIBLE_DEVICES": DEVICES,
+            "ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3" if fast_lane_layout == "dual" else DEVICES,
             "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS": "0",
             # Match the updatable ND weights used by the RL servers.
             "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT": "on",
@@ -90,7 +102,7 @@ def plan(args, directory):
             "--tp-size",
             str(tp),
             "--base-gpu-id",
-            str(max(0, offset - 1) * tp),
+            str(device_group * tp),
             "--dtype",
             "bfloat16",
             "--qsa-indexer-dtype",
@@ -142,8 +154,8 @@ def plan(args, directory):
             "env": env,
             "name": name,
             "url": f"http://{LOOPBACK}:{port}",
-            "role": role if offset else "null",
-            "bootstrap": bootstrap(args, offset) if offset else None,
+            "role": "null" if role == "reference" else role,
+            "bootstrap": None if role == "reference" else bootstrap(args, offset),
         }
     return services
 

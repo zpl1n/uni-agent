@@ -16,7 +16,9 @@ pytestmark = [pytest.mark.cpu, pytest.mark.level0]
 
 def test_mooncake_reuse_requires_tp2_profile(monkeypatch, tmp_path):
     monkeypatch.setattr(a5, "devices", lambda: ["--device", "/dev/davinci0"])
-    args = SimpleNamespace(stage="pd-rebalance", workspace="/wk", model="/weights", steps=2, profile_switch=True)
+    args = SimpleNamespace(
+        stage="pd-rebalance", workspace="/wk", model="/weights", steps=2, profile_switch=True, image="example:latest"
+    )
     flag = "SGLANG_PD_MOONCAKE_REUSE=1"
     assert flag not in a5.docker_command(args, tmp_path)
     args.reuse_mooncake = True
