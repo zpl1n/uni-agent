@@ -62,8 +62,8 @@ def docker_command(args, result):
         raise ValueError("--prewarm-tp requires pd-train-cycle")
     profile_switch = getattr(args, "profile_switch", False)
     reuse = getattr(args, "reuse_mooncake", False)
-    if reuse and (not profile_switch or args.stage != "pd-rebalance"):
-        raise ValueError("--reuse-mooncake requires pd-rebalance --profile-switch")
+    if reuse and (not profile_switch or args.stage not in {"pd-rebalance", "pd-train-cycle"}):
+        raise ValueError("--reuse-mooncake requires --profile-switch and pd-rebalance or pd-train-cycle")
     if profile_switch and args.stage not in {"pd-rebalance", "pd-train-cycle"}:
         raise ValueError("--profile-switch requires pd-rebalance or pd-train-cycle")
     if reshard and args.stage != "pd-train-cycle":
@@ -98,7 +98,9 @@ def docker_command(args, result):
     if rollout_hccl_default:
         cmd.extend(["-e", "UA_QWEN4_ROLLOUT_HCCL_DEFAULT=1"])
     if reuse:
-        cmd.extend(["-e", "SGLANG_PD_MOONCAKE_REUSE=1"])
+        # The RL launcher sets the SGLang flag only on the moving Ray actor.
+        key = "UA_QWEN4_PDT_REUSE_MOONCAKE" if args.stage == "pd-train-cycle" else "SGLANG_PD_MOONCAKE_REUSE"
+        cmd.extend(["-e", f"{key}=1"])
     if diagnose_tp:
         cmd.extend(["-e", "SGLANG_NPU_TP_DIAGNOSTICS=1", "-e", "ASCEND_PROCESS_LOG_PATH=/results/plog"])
     if sync_ipc:
@@ -172,8 +174,8 @@ def main():
         parser.error("--diagnose-tp, --sync-ipc and --rollout-hccl-default require pd-train-cycle")
     if args.prewarm_tp and args.stage != "pd-train-cycle":
         parser.error("--prewarm-tp requires pd-train-cycle")
-    if args.reuse_mooncake and (args.stage != "pd-rebalance" or not args.profile_switch):
-        parser.error("--reuse-mooncake requires pd-rebalance --profile-switch")
+    if args.reuse_mooncake and (args.stage not in {"pd-rebalance", "pd-train-cycle"} or not args.profile_switch):
+        parser.error("--reuse-mooncake requires --profile-switch and pd-rebalance or pd-train-cycle")
     if args.profile_switch and args.stage not in {"pd-rebalance", "pd-train-cycle"}:
         parser.error("--profile-switch requires pd-rebalance or pd-train-cycle")
     if args.reshard and args.stage != "pd-train-cycle":
@@ -214,7 +216,7 @@ def watch_stage(args):
             time.sleep(10)
 
 
-def training_profile(result, steps):
+def training_profile(result, steps, *, expect_reuse=False):
     if __package__:
         from ..pd_profile import summarize_training
     else:
@@ -226,9 +228,9 @@ def training_profile(result, steps):
         finally:
             sys.path.pop(0)
 
-    report = summarize_training(result / "switch-profiles", result / "console.log", steps)
+    report = summarize_training(result / "switch-profiles", result / "console.log", steps, expect_reuse=expect_reuse)
     (result / "switch-profile.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    return report["directions"]
+    return report
 
 
 def run_once(args, deadline=None):
@@ -271,7 +273,12 @@ def run_once(args, deadline=None):
             summary["guard_yielded"] = (result / "yielded").is_file()
         if getattr(args, "profile_switch", False):
             try:
-                summary["switch_profile"] = training_profile(result, args.steps)
+                reuse = getattr(args, "reuse_mooncake", False)
+                report = training_profile(result, args.steps, expect_reuse=reuse)
+                summary["switch_profile"] = report["directions"]
+                if reuse:
+                    summary["mooncake_reuse"] = report["reuse"]
+                    issues.extend(f"Mooncake reuse: {issue}" for issue in report["reuse"]["issues"])
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 issues.append(f"Incomplete training switch profile: {exc}")
         if job.returncode:

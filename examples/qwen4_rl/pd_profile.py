@@ -105,18 +105,18 @@ def _reuse_summary(rows):
             )
             if counters.get("join_timeouts"):
                 issues.append(f"{label}: worker join timed out")
-            if record["prepare"]:
-                if touched or any(counters.get(k) for k in ("registration_reused", "reuse_regions", "reuse_bytes")):
-                    issues.append(f"{label}: preflight changed registrations")
-                continue
-
-            commits += 1
             reused = counters.get("registration_reused")
             fallback = {
                 key.removeprefix("reuse_fallback_"): count
                 for key, count in counters.items()
                 if key.startswith("reuse_fallback_") and count
             }
+            if record["prepare"]:
+                if touched or fallback or reused or counters.get("reuse_regions") or counters.get("reuse_bytes"):
+                    issues.append(f"{label}: preflight changed registrations")
+                continue
+
+            commits += 1
             if type(reused) is not int or reused not in (0, 1):
                 issues.append(f"{label}: missing or invalid registration_reused")
             elif not reused:
@@ -169,9 +169,20 @@ def summarize(directory: Path, epochs: list[dict], tp: int, *, expect_reuse=Fals
         directions[row["direction"]].append(row)
         previous = row
 
+    unchanged = []
     for path in sorted(directory.glob("*.json")):
         record = json.loads(path.read_text(encoding="utf-8"))
         _validate(record, tp)
+        # The training route table checks all four actors, including unchanged
+        # roles at the initial weight boundary. Such checks cannot establish
+        # coverage of the switching actor, even if their rank numbers match.
+        if (
+            "version" in rows[0]
+            and record["prepare"]
+            and record.get("old_role") == record.get("new_role") in ("decode", "prefill")
+        ):
+            unchanged.append(record)
+            continue
         rank, pid = record["rank"], record["pid"]
         if pids.setdefault(rank, pid) != pid or len(set(pids.values())) != len(pids):
             raise ValueError("TP worker identity changed or aliased")
@@ -207,7 +218,12 @@ def summarize(directory: Path, epochs: list[dict], tp: int, *, expect_reuse=Fals
     if expect_reuse:
         if tp != 2:
             raise ValueError("Mooncake registration reuse requires TP2")
-        report["reuse"] = _reuse_summary(rows)
+        evidence = rows
+        if unchanged:
+            # Check these for unexpected engine calls without counting any hits.
+            report["unchanged_prepares"] = unchanged
+            evidence = [*rows, dict(epoch="unchanged", prepares=unchanged, ranks=[])]
+        report["reuse"] = _reuse_summary(evidence)
         # Keep zero-call timings directly comparable to the unoptimized control.
         for summary in [*rows, *report["directions"].values()]:
             for name in ("engine.batch_register", "engine.batch_deregister"):
@@ -215,8 +231,12 @@ def summarize(directory: Path, epochs: list[dict], tp: int, *, expect_reuse=Fals
     return report
 
 
-def summarize_training(directory: Path, log: Path, steps: int) -> dict:
-    """Join TP2 slot 3's cycle traces to scheduler profiles, excluding the preceding drain."""
+def summarize_training(directory: Path, log: Path, steps: int, *, expect_reuse=False) -> dict:
+    """Join slot 3's two TP2 switches per version, excluding drain and Train handoff.
+
+    A complete profile can fail the reuse checks. Return its evidence and
+    issues together so the caller can persist both before rejecting the run.
+    """
     if type(steps) is not int or steps < 1:
         raise ValueError("Expected a positive number of training steps")
     roles = ("decode", "prefill", "decode")
@@ -260,4 +280,4 @@ def summarize_training(directory: Path, log: Path, steps: int) -> dict:
     # Ray logs may arrive out of order. Each policy version must complete both switches.
     if len(epochs) != 2 * steps:
         raise ValueError(f"Expected {2 * steps} pdt_switch events, found {len(epochs)}")
-    return summarize(directory, [epochs[i] for i in sorted(epochs)], tp=2)
+    return summarize(directory, [epochs[i] for i in sorted(epochs)], tp=2, expect_reuse=expect_reuse)

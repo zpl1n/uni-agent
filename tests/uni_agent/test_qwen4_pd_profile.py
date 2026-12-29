@@ -159,8 +159,8 @@ def test_reject_bad_profiles(tmp_path, case):
         summarize(tmp_path, epochs, 2)
 
 
-def _cycle_trace(directory, index):
-    row = _switch(directory, index)
+def _cycle_trace(directory, index, *, reuse=False):
+    row = _reused_switch(directory, index) if reuse else _switch(directory, index)
     version, phase = divmod(index - 1, 2)
     return (
         f"\x1b[36m(Actor pid=123)\x1b[0m UA_QWEN4_TRACE event=pdt_switch version={version} phase={phase + 1} "
@@ -236,6 +236,65 @@ def test_reuse_counts_both_ranks_and_includes_zero_call_timings(tmp_path):
         for name in ("engine.batch_register", "engine.batch_deregister"):
             assert row["functions"][name] == dict(self_s=0, total_s=0, calls=0, self_pct=0)
     assert "reuse" not in summarize(tmp_path, epochs, 2)
+
+
+def test_training_reuse_counts_only_role_changes_across_weight_versions(tmp_path):
+    log = tmp_path / "train.log"
+    lines = [_cycle_trace(tmp_path, i, reuse=True) for i in (4, 1, 2, 3)]
+    log.write_text("\nUA_QWEN4_TRACE event=pdt_release version=0 slot=3\n".join(lines))
+    # A version check can be outside a switch window and belong to another PID.
+    unchanged = json.loads((tmp_path / "1-ready0.json").read_text())
+    unchanged.update(pid=31, old_role="decode", new_role="decode", start_ns=1, end_ns=5)
+    (tmp_path / "noop.json").write_text(json.dumps(unchanged))
+    report = summarize_training(tmp_path, log, 2, expect_reuse=True)
+    assert report["unchanged_prepares"] == [unchanged]
+    assert report["reuse"] == dict(
+        rank_commits=8,
+        hits=8,
+        fallbacks=0,
+        fallback_reasons={},
+        reuse_regions=8 * 113,
+        reuse_bytes=4 * 2001,
+        batch_register_calls=0,
+        batch_deregister_calls=0,
+        issues=[],
+    )
+    assert all(len(epoch["prepares"]) == 3 for epoch in report["epochs"])
+    assert "reuse" not in summarize_training(tmp_path, log, 2)
+
+
+def test_training_reuse_keeps_noncritical_rank_fallback_evidence(tmp_path):
+    log = tmp_path / "train.log"
+    log.write_text("\n".join(_cycle_trace(tmp_path, i, reuse=True) for i in (1, 2)))
+    path = tmp_path / "2-worker0.json"
+    worker = json.loads(path.read_text())
+    worker["counters"] = dict(registration_reused=0, reuse_fallback_owners=1)
+    for name in ("engine.batch_deregister", "engine.batch_register"):
+        worker["functions"][name] = dict(calls=1, total_ns=0, self_ns=0)
+    path.write_text(json.dumps(worker))
+    report = summarize_training(tmp_path, log, 1, expect_reuse=True)
+    assert report["epochs"][1]["critical_rank"] == 1
+    evidence = report["reuse"]
+    assert evidence["hits"] == 3 and evidence["rank_commits"] == 4
+    assert evidence["fallbacks"] == 1 and evidence["fallback_reasons"] == {"owners": 1}
+    assert evidence["batch_register_calls"] == evidence["batch_deregister_calls"] == 1
+    assert "epoch 2 rank 0" in evidence["issues"][0]
+
+
+def test_unchanged_training_preflight_cannot_hide_registration_or_replace_switch_evidence(tmp_path):
+    log = tmp_path / "train.log"
+    log.write_text("\n".join(_cycle_trace(tmp_path, i, reuse=True) for i in (1, 2)))
+    ready = tmp_path / "1-ready0.json"
+    record = json.loads(ready.read_text())
+    record.update(old_role="prefill", new_role="prefill")
+    record["functions"]["engine.batch_register"] = dict(calls=1, total_ns=0, self_ns=0)
+    (tmp_path / "noop.json").write_text(json.dumps(record))
+    evidence = summarize_training(tmp_path, log, 1, expect_reuse=True)["reuse"]
+    assert evidence["hits"] == 4 and evidence["batch_register_calls"] == 1
+    assert "preflight changed registrations" in evidence["issues"][0]
+    ready.unlink()
+    with pytest.raises(ValueError, match="Incomplete TP coverage"):
+        summarize_training(tmp_path, log, 1, expect_reuse=True)
 
 
 @pytest.mark.parametrize(

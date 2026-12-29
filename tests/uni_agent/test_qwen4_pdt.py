@@ -120,6 +120,7 @@ def test_snapshot_launch_requires_explicit_cycle_step(tmp_path, monkeypatch, cap
 
 @pytest.mark.parametrize("mode", ["cycle", "static"])
 def test_accepted_round(tmp_path, monkeypatch, capsys, mode):
+    monkeypatch.setenv("UA_QWEN4_PDT_REUSE_MOONCAKE", "1")
     monkeypatch.setenv("UA_QWEN4_ROLLOUT_HCCL_DEFAULT", "1")
     monkeypatch.setenv("SGLANG_NPU_TP_DIAGNOSTICS", "1")
     monkeypatch.setenv("SGLANG_NPU_IPC_SYNC", "1")
@@ -134,6 +135,8 @@ def test_accepted_round(tmp_path, monkeypatch, capsys, mode):
     for option in ["GEN_TP=2", "ROLLOUT_GPU_MEM_UTIL=0.70", "PDTFramework", "PDTAdapter", "qwen4_pdt_mode=" + mode]:
         assert option in preview
     assert ("runtime_env.env_vars.SGLANG_PD_SWITCH_PROFILE_DIR=" in preview) == (mode == "cycle")
+    assert ("custom.qwen4_pdt_reuse_mooncake=True" in preview) == (mode == "cycle")
+    assert "env_vars.SGLANG_PD_MOONCAKE_REUSE=" not in preview
     assert ("custom.qwen4_rollout_hccl_default=True" in preview) == (mode == "cycle")
     assert ("engine_kwargs.sglang.pre_warm_nccl=True" in preview) == (mode == "cycle")
     for key in ("SGLANG_NPU_TP_DIAGNOSTICS", "SGLANG_NPU_IPC_SYNC"):

@@ -13,7 +13,7 @@ python3 examples/qwen4_rl/container/a5.py pd-rebalance --workspace "$WORKSPACE" 
 
 在各自结果目录的 `pd/qwen4-pd-*/switch-profile.json` 检查两方向耗时。复用组还需核对 `reuse`。三次往返应得到 12 份 rank 提交，`hits=12`，`fallbacks=0`，`batch_register_calls=0`，`batch_deregister_calls=0`，`issues` 为空。调用次数只统计角色切换，初始注册和最终退出不计。复用区域数与字节数按所有提交累加，不能用作单卡常驻容量。仅检查零调用无法证明复用，报告还要求明确命中、真实非零字节和同一个传输引擎。回退会保留报告并拒绝本轮性能验收。
 
-两次运行都应完成 28 组配对请求、通过路由和 logprob 检查，且退出码为零。先对照函数时间和切换总耗时，再单独评估 RL。这个独立验证入口不启用训练侧复用。
+两次运行都应完成 28 组配对请求、通过路由和 logprob 检查，且退出码为零。先对照函数时间和切换总耗时，再单独评估 RL。训练验证请使用 [同轮训练入口](README.md#同轮训练中复用-mooncake-注册并验证重分片) 的 `--profile-switch --reuse-mooncake`。仅切换角色的实例可以复用同一轮内的注册，Train 前后仍执行注销与重新注册。
 
 ## 为什么先做注册复用
 

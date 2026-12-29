@@ -140,6 +140,8 @@ def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None):
                 "actor_rollout_ref.actor.ppo_epochs=1",
             ]
         if pd_switch == "cycle":
+            if os.getenv("UA_QWEN4_PDT_REUSE_MOONCAKE") == "1":
+                args.append(f"++{rollout}.custom.qwen4_pdt_reuse_mooncake=True")
             if os.getenv("UA_QWEN4_ROLLOUT_HCCL_DEFAULT") == "1":
                 args.append(f"++{rollout}.custom.qwen4_rollout_hccl_default=True")
             for key in ("SGLANG_NPU_TP_DIAGNOSTICS", "SGLANG_NPU_IPC_SYNC"):
