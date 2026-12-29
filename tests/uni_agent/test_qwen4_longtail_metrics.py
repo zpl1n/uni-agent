@@ -169,6 +169,27 @@ class TestLongTailMetrics(unittest.TestCase):
         self.assertTrue(metrics["mixed_settings"])
         self.assertFalse(metrics["valid"])
 
+    def test_logprob_identity_requires_same_tokens_and_complete_scores(self):
+        requests, results = _fixture()
+        baseline = report.summarize(requests, results)
+
+        def compare():
+            return report.compare(baseline, report.summarize(requests, results))
+
+        self.assertTrue(compare()["same_logprobs"])
+        results[0]["output_logprobs"][1] -= 0.1
+        difference = compare()
+        self.assertTrue(difference["same_outputs"])
+        self.assertFalse(difference["same_logprobs"])
+        self.assertEqual(difference["different_logprob_ids"], [requests[0]["request_id"]])
+        results[0]["output_ids"][0] = 9
+        self.assertEqual(compare()["different_logprob_ids"], [])
+        self.assertIsNone(compare()["same_logprobs"])
+        results[0]["output_ids"][0] = 3
+        del results[0]["output_logprobs"]
+        self.assertEqual(compare()["logprob_compared_requests"], 3)
+        self.assertIsNone(compare()["same_logprobs"])
+
     def test_paired_comparison_separates_speed_and_token_identity(self):
         requests, results = _fixture()
         baseline = report.summarize(requests, results)

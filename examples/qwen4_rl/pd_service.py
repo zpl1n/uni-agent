@@ -122,6 +122,11 @@ def plan(args, directory, *, fast_lane_layout=None):
         fraction = getattr(args, "mem_fraction_static", None)
         if fraction is not None:
             cmd.extend(("--mem-fraction-static", str(fraction)))
+        if fast_lane_layout == "dual" and not getattr(args, "native_batching", False):
+            # Packed prompt lengths can change the residual stream. Admit one
+            # prompt at a time, while keeping concurrent decode on both TP2s.
+            cmd.extend(("--prefill-max-requests", "1", "--disable-overlap-schedule"))
+            env["SGLANG_NPU_QSA_BATCH_INVARIANT"] = "1"
         if role != "reference":
             env.update(
                 SGLANG_HOST_IP=args.rpc_host,

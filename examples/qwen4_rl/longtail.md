@@ -88,6 +88,31 @@ python examples/qwen4_rl/fast_lane_study.py \
 - `matrix/summary.json` 中每个场景都有双普通实例 FIFO 基线和 Fast 并发上限为 1、2、3 的三组对照。总并发固定为 4，输入至少 256 token 的请求可进入 Fast，满载时允许回流。每种配置复用同一批请求。紧凑场景为 8 组中有 2 或 3 组长请求，长输出预算 64 或 128。默认场景为 16 组中有 2 组长请求，长输出预算 256。组数和其他预算也随场景改变，跨场景不能只归因于长请求占比。峰值是客户端在途数。
 - `--repeats` 仅控制性能矩阵。正式比较时增加重复数，检查 `valid`、`same_outputs` 和每轮配对结果。墙钟加速比按同场景基线耗时除以候选耗时计算。输出变化时只能比较固定 token 预算下的处理时间。
 
+### 排查并发数值偏差
+
+四卡 `--layout dual` 默认采用以下设置。两个 TP2 实例使用相同参数，总并发上限仍为 4。八卡 `pd-fast` 的启动参数保持原样。
+
+- `--prefill-max-requests 1` 限制每次 Prefill 新接收的请求数。多条提示词打包时，即使提示词的第一个 token 相同，改变总行数也可能让残差流出现差异。这个限制会降低 Prefill 合批能力。
+- `SGLANG_NPU_QSA_BATCH_INVARIANT=1` 在普通 eager Decode 时按 query 创建独立 GBSA 调度，每一步中各注意力层复用调度。各请求仍可一起 Decode，GBSA 的调用次数会随批大小增加。此选项不适用于图回放或投机解码。显式设置 `SGLANG_NPU_QSA_EAGER_FIA=1` 时 FIA 路径优先，单条基准也可能改变。
+- `--disable-overlap-schedule` 统一诊断与逐 token 回放的调度条件。仅关闭调度重叠不能消除合批偏差。
+
+在干净的环境中给 `fast_lane_bench.py --layout dual` 加 `--native-batching` 可以复测原生调度。外部服务须自行设置上述启动参数，客户端无法更改已经运行的服务。未固定权重、使用采样或改变推理内核时，不能从本实验推断输出等价。
+
+以下命令用于连接两个独立的在线实例，均以各实例自己的单条输出为基准。先用自由生成检查批内所有位置，再用固定前缀排除前序输出变化。固定前缀需要启动时额外开启 `SGLANG_ENABLE_QWEN4_REPLAY=1` 并指定 `--sampling-defaults openai`。
+
+```bash
+python examples/qwen4_rl/fast_lane_parity.py --batch-sweep \
+  --endpoint "$REGULAR" --endpoint "$FAST" --config "$MODEL/config.json" \
+  --workload requests.jsonl --tokens 16 --repeats 2 --output sweep.json
+python examples/qwen4_rl/fast_lane_parity.py --fixed-prefix --transport both \
+  --endpoint "$REGULAR" --endpoint "$FAST" --config "$MODEL/config.json" \
+  --workload requests.jsonl --tokens 16 --repeats 2 --output fixed.json
+```
+
+`--batch-sweep` 每端每次重复比较 11 条结果，覆盖两种双请求组合、三请求和四请求。`--fixed-prefix` 将每条请求的前 15 个输出固定为单条参考中相应的 token，比较这些 token 的原始 logprob 与 R3，并让第 16 个 token 自由生成。检查 `completed` 和 `consistent` 两个字段。判定要求输出 ID 和 R3 相同、共同前缀 logprob 最大绝对差不超过 1e-5。原生 HTTP 批量提交的请求数不能代替服务日志里的实际 Decode 并发数。
+
+性能矩阵的每个配对结果还给出 `same_logprobs`，用于检查整条输出的概率值是否完全相同。只有输出 ID 一致且双方都有完整概率时才比较。缺失或无法对齐时该字段为空，`logprob_compared_requests` 给出实际可比较的条数。矩阵不采集 R3，需结合独立探针判断。
+
 ## M4　分段交接验证
 
 `--phase handoffs` 测试两种方向，每个跨实例案例都配一个原实例分段对照。默认对 64、128、256 token 的输入各生成 16 个 token，在第 1、8、15 个输出之后交接。源请求先自然完成，交接的对象是已提交的 token 前缀。两种模式都需目标重新计算状态，尚无在途 KV 或线性注意力状态传输。

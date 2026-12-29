@@ -78,6 +78,7 @@ def _record(req, row):
         "prompt_tokens": len(req["input_ids"]),
         "output_tokens": len(ids),
         "output_sha256": digest(ids),
+        "logprob_sha256": digest([float(p) or 0.0 for p in probs]) if probs is not None else None,
         "queue_s": start - queued,
         "service_s": end - start,
         "latency_s": end - queued,
@@ -210,6 +211,14 @@ def compare(baseline, candidate):
     issues = ("missing_ids", "duplicate_ids", "failed_ids", "unexpected_ids")
     common = left.keys() & right.keys()
     mismatches = sorted(k for k in common if left[k]["output_sha256"] != right[k]["output_sha256"])
+    # A logprob belongs to a token and its prefix. Only compare whole traces
+    # for identical outputs, and report missing data as unverified.
+    scored = {
+        k
+        for k in common.difference(mismatches)
+        if left[k].get("logprob_sha256") is not None and right[k].get("logprob_sha256") is not None
+    }
+    probability_mismatches = sorted(k for k in scored if left[k]["logprob_sha256"] != right[k]["logprob_sha256"])
     same_workload = baseline["workload_sha256"] == candidate["workload_sha256"]
     same_version = baseline["policy_version"] == candidate["policy_version"]
     same_settings = all(baseline.get(k) == candidate.get(k) for k in ("concurrency", "ignore_eos"))
@@ -222,6 +231,9 @@ def compare(baseline, candidate):
         "compared_requests": len(common),
         "different_output_ids": mismatches,
         "same_outputs": not mismatches if comparable else None,
+        "logprob_compared_requests": len(scored),
+        "different_logprob_ids": probability_mismatches,
+        "same_logprobs": not probability_mismatches if comparable and scored and scored == common else None,
         "unpaired_ids": sorted(left.keys() ^ right.keys()),
         "baseline_issues": {k: baseline[k] for k in issues if baseline[k]},
         "candidate_issues": {k: candidate[k] for k in issues if candidate[k]},

@@ -189,3 +189,156 @@ def test_only_diverged_route_rows_and_lp_threshold():
 def test_retraction_is_inconclusive():
     records = [{"forward_entry_time": 1.5}, {"forward_entry_time": 1.5, "num_retractions": 1}]
     assert parity._evidence(records, [{}])["same_prefill_batch"] is None
+
+
+@pytest.mark.parametrize("perturb", ["none", "logprob", "route", "argmax"])
+def test_fixed_prefix_per_row_and_engine(monkeypatch, perturb):
+    prompts = parity._prompts(WORKLOAD, None)
+    prompt_ids = [p["input_ids"] for p in prompts]
+    calls = []
+
+    def serve(url, body, timeout):
+        batch = isinstance(body["rid"], list)
+        inputs = body["input_ids"] if batch else [body["input_ids"]]
+        rids = body["rid"] if batch else [body["rid"]]
+        params = body["sampling_params"] if batch else [body["sampling_params"]]
+        lane = url.rsplit("/", 1)[-1]
+        replies = []
+        for i, (prompt, rid, param) in enumerate(zip(inputs, rids, params, strict=True)):
+            assert param["max_new_tokens"] == 4
+            prefix = param.get("custom_params", {}).get("qwen4_replay_prefix")
+            expected = [11 + prompt_ids.index(prompt), 12, 13 if lane == "a" else 15]
+            if batch:
+                assert prefix == expected
+            if prefix is not None:
+                assert len(prefix) == 3
+            reply = _reply(prompt, rid, 4, version=lane, stamp=1)
+            meta = reply["meta_info"]
+            reply["output_ids"][:3] = prefix or expected
+            if batch and i == 1 and lane == "b" and prompt == prompt_ids[0]:
+                if perturb == "logprob":
+                    meta["output_token_logprobs"][1][0] -= 0.2
+                elif perturb == "route":
+                    raw = base64.b64decode(meta["routed_experts"])
+                    meta["routed_experts"] = base64.b64encode(raw[:-4] + struct.pack("<i", 15)).decode()
+                elif perturb == "argmax":
+                    reply["output_ids"][3] += 1
+            for token, pair in zip(reply["output_ids"], meta["output_token_logprobs"], strict=True):
+                pair[1] = token
+            replies.append(reply)
+        if batch:
+            calls.append([prompt_ids.index(p) for p in inputs])
+            return replies[::-1]
+        return replies[0]
+
+    monkeypatch.setattr(parity.probe_pd, "generate", serve)
+    result = parity.run(
+        {"a": "http://localhost/a", "b": "http://localhost/b"},
+        WORKLOAD,
+        CONFIG,
+        fixed_prefix=True,
+        tokens=4,
+        repeats=1,
+        transport="both",
+    )
+    assert result["completed"] and result["forced_tokens"] == 3
+    assert result["instances"]["a"]["consistent"]
+    assert result["instances"]["b"]["consistent"] == result["consistent"] == (perturb == "none")
+    assert calls == [[0, 1], [1, 0], [0, 2], [2, 0]] * 2
+    assert len(result["cases"]) == 22 and len(result["summary"]) == 14
+    checks = [s for s in result["summary"] if s["instance"] == "b" and s["primary_position"] == 1]
+    assert len(checks) == 2
+    for row in checks:
+        assert row["free_token_equal"] == (perturb != "argmax")
+        assert row["first_token_diff_index"] == (3 if perturb == "argmax" else None)
+        assert row["max_forced_logprob_diff"] == pytest.approx(0.2 if perturb == "logprob" else 0)
+        assert row["first_logprob_violation_index"] == (1 if perturb == "logprob" else None)
+        assert row["first_route_row"] == (6 if perturb == "route" else None)
+        assert row["consistent"] == (perturb == "none")
+    json.dumps(result, allow_nan=False)
+
+
+def test_fixed_prefix_rejects_ignored_replay(monkeypatch):
+    def serve(url, body, timeout):
+        return _reply(body["input_ids"], body["rid"], 2)
+
+    monkeypatch.setattr(parity.probe_pd, "generate", serve)
+    kwargs = dict(endpoints=["http://regular"], workload=WORKLOAD, text_config=CONFIG, fixed_prefix=True, repeats=1)
+    result = parity.run(**kwargs, tokens=2)
+    assert not result["completed"] and not result["consistent"]
+    assert result["errors"] == ["instance_0/preflight/single/0"]
+    assert not result["summary"]
+    for invalid in (1, 258):
+        with pytest.raises(ValueError, match="2..257"):
+            parity.run(**kwargs, tokens=invalid)
+
+
+@pytest.mark.parametrize("failure", [None, "non_primary", "duplicate", "version"])
+def test_unforced_batch_sweep(monkeypatch, failure):
+    workload = build_workload(groups=4, prompt_lengths=(2, 3, 4), mix=(1, 1, 2))
+    primary, same, mixed = parity._prompts(workload, None)
+    fourth = next(row for row in workload if len(row["input_ids"]) == 3)
+    ordered = [r["input_ids"] for r in (primary, same, mixed, fourth)]
+    calls = []
+
+    def serve(url, body, timeout):
+        assert body["sampling_params"] == {"max_new_tokens": 4, "temperature": 0, "ignore_eos": True}
+        batch = isinstance(body["rid"], list)
+        prompts = body["input_ids"] if batch else [body["input_ids"]]
+        rids = body["rid"] if batch else [body["rid"]]
+        calls.append([ordered.index(p) for p in prompts])
+        lane = url.rsplit("/", 1)[-1]
+        replies = []
+        for p, rid in zip(prompts, rids, strict=True):
+            reply = _reply(p, rid, 4, stamp=1, version=lane)
+            meta = reply["meta_info"]
+            token = 50 + ordered.index(p) + int(lane == "b") * 10
+            reply["output_ids"][0] = meta["output_token_logprobs"][0][1] = token
+            replies.append(reply)
+        if len(replies) == 4 and lane == "b":
+            if failure == "non_primary":
+                meta["output_token_logprobs"][1][0] -= 0.25
+                reply["output_ids"][2] = meta["output_token_logprobs"][2][1] = 300
+                raw = base64.b64decode(meta["routed_experts"])
+                meta["routed_experts"] = base64.b64encode(struct.pack("<i", 99) + raw[4:]).decode()
+            elif failure == "duplicate":
+                meta["id"] = rids[0]
+            elif failure == "version":
+                meta["weight_version"] = "stale"
+        return replies[::-1] if batch else replies[0]
+
+    monkeypatch.setattr(parity.probe_pd, "generate", serve)
+    result = parity.run(
+        {"a": "http://localhost/a", "b": "http://localhost/b"}, workload, CONFIG, tokens=4, repeats=1, batch_sweep=True
+    )
+    assert calls == [[0], [1], [2], [3], [0, 1], [2, 0], [0, 2, 1], [0, 1, 2, 3]] * 2
+    assert result["batch_sweep"] and not result["fixed_prefix"] and result["forced_tokens"] == 0
+    assert result["instances"]["a"]["consistent"]
+    assert result["completed"] == (failure in (None, "non_primary"))
+    assert result["consistent"] == (failure is None)
+    assert len(result["summary"]) == (18 if failure == "duplicate" else 22)
+    assert all(r["same_prefill_batch"] for r in result["summary"])
+    assert len({r["rid"] for r in result["summary"]}) == len(result["summary"])
+    if failure == "non_primary":
+        (bad,) = [r for r in result["summary"] if not r["consistent"]]
+        assert bad["instance"] == "b" and bad["batch_size"] == 4 and bad["position"] == 3
+        assert bad["request_id"] == fourth["request_id"]
+        assert bad["first_logprob_diff_index"] == 1 and bad["first_token_diff_index"] == 2
+        assert bad["first_route_row"] == 0
+    json.dumps(result, allow_nan=False)
+
+
+def test_batch_sweep_local_and_exclusive(monkeypatch):
+    def serve(url, body, timeout):
+        if isinstance(body["rid"], list):
+            return [_reply(p, rid, 2) for p, rid in zip(body["input_ids"], body["rid"], strict=True)]
+        return _reply(body["input_ids"], body["rid"], 2)
+
+    monkeypatch.setattr(parity.probe_pd, "generate", serve)
+    kwargs = dict(
+        endpoints=["http://regular"], workload=WORKLOAD, text_config=CONFIG, batch_sweep=True, repeats=1, tokens=2
+    )
+    assert parity.run(**kwargs)["consistent"]
+    for params in (dict(fixed_prefix=True), dict(transport="parallel")):
+        with pytest.raises(ValueError, match="batch sweep"):
+            parity.run(**kwargs, **params)

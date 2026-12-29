@@ -61,9 +61,12 @@ def _request(endpoint, payload, clock, timeout, deadline, timing, barrier=None):
         timing["http_end_s"] = time.perf_counter() - clock
 
 
-def _send(endpoint, inputs, tokens, transport, clock, timeout, deadline, timings):
+def _send(endpoint, inputs, tokens, transport, clock, timeout, deadline, timings, prefixes=None):
     rids = [secrets.token_hex(12) for _ in inputs]
     payloads = [dict(probe_pd.payload_for(ids, tokens), rid=rid) for ids, rid in zip(inputs, rids, strict=True)]
+    if prefixes is not None:
+        for body, prefix in zip(payloads, prefixes, strict=True):
+            body["sampling_params"]["custom_params"] = {"qwen4_replay_prefix": prefix.copy()}
     if transport == "parallel":
         gate = Barrier(2)
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -76,6 +79,8 @@ def _send(endpoint, inputs, tokens, transport, clock, timeout, deadline, timings
         body = payloads[0]
         if transport == "batch":
             body = dict(body, input_ids=inputs, rid=rids)
+            if prefixes is not None:
+                body["sampling_params"] = [item["sampling_params"] for item in payloads]
         reply = _request(endpoint, body, clock, timeout, deadline, timings[0])
         replies = reply if transport == "batch" else [reply]
     if not isinstance(replies, list) or len(replies) != len(inputs):
@@ -125,11 +130,11 @@ def _evidence(records, timings):
     stamps = [r.get("forward_entry_time") for r in records]
     same = None
     if (
-        len(stamps) == 2
+        len(stamps) >= 2
         and all(stamp is not None and stamp > 0 for stamp in stamps)
         and not any(r.get("num_retractions") for r in records)
     ):
-        same = stamps[0] == stamps[1]
+        same = len(set(stamps)) == 1
     overlap = None
     if len(timings) == 2:
         overlap = max(0, min(t["http_end_s"] for t in timings) - max(t["http_start_s"] for t in timings))
@@ -194,6 +199,8 @@ def _diff(reference, current, row_bytes, top_k):
         "first_token_diff_index": prefix if prefix < len(pairs) else None,
         "first_token_diff_ids": list(pairs[prefix]) if prefix < len(pairs) else None,
         "shared_output_tokens": prefix,
+        "first_logprob_diff_index": next((i for i, delta in enumerate(deltas) if delta), None),
+        "first_logprob_violation_index": next((i for i, delta in enumerate(deltas) if delta > 1e-5), None),
         "max_shared_prefix_logprob_diff": max(deltas, default=None),
         "first_route_row": first,
         "first_shared_expert_set_change": first_set_change,
@@ -207,6 +214,136 @@ def _diff(reference, current, row_bytes, top_k):
     }
 
 
+def _local_probe(servers, prompts, tokens, repeats, modes, row_bytes, top_k, timeout, max_seconds, batch_sweep):
+    """Compare against singleton anchors generated independently on each endpoint."""
+    clock = time.perf_counter()
+    cases, summary, errors = [], [], []
+    instances = {}
+    if batch_sweep:
+        plan = [
+            ("same", "batch", ["primary", "same"]),
+            ("mixed", "batch", ["mixed", "primary"]),
+            ("three", "batch", ["primary", "mixed", "same"]),
+            ("four", "batch", ["primary", "same", "mixed", "fourth"]),
+        ]
+    else:
+        plan = [("single", "single", ["primary"])]
+        for mode in modes:
+            for kind in ("same", "mixed"):
+                plan.append((kind, mode, ["primary", kind]))
+                if mode == "batch":
+                    plan.append((kind, mode, [kind, "primary"]))
+    expected = sum(len(order) for _, _, order in plan) if batch_sweep else len(plan)
+
+    def execute(name, shape, mode, order, repeat, prefixes=None):
+        label = f"{name}/{shape}/{mode}/{repeat}"
+        if order[0] != "primary" and len(order) == 2:
+            label += "/reversed"
+        timings = [{} for _ in range(2 if mode == "parallel" else 1)]
+        case = dict(case=label, instance=name, shape=shape, transport=mode, repeat=repeat, order=order, http=timings)
+        cases.append(case)
+        inputs = [prompts[k]["input_ids"] for k in order]
+        try:
+            replies = _send(servers[name], inputs, tokens, mode, clock, timeout, clock + max_seconds, timings, prefixes)
+            captures = [
+                _capture(reply, len(ids), tokens, row_bytes) for reply, ids in zip(replies, inputs, strict=True)
+            ]
+            records = [r for r, _ in captures]
+            case["responses"] = records
+            case["batch_evidence"] = _evidence(records, timings)
+            if prefixes is not None:
+                for record, prefix in zip(records, prefixes, strict=True):
+                    if record["output_ids"][: len(prefix)] != prefix:
+                        raise ValueError("Server did not honor the requested prefix")
+            return case, captures
+        except Exception as exc:
+            case["error"] = f"{type(exc).__name__}: {exc}"
+            errors.append(label)
+            return case, None
+
+    def measure(name):
+        anchors, prefixes = {}, {}
+        for kind in prompts:
+            case, response = execute(name, f"anchor_{kind}", "single", [kind], 0)
+            if response is None:
+                return
+            anchors[kind] = (case["case"], response[0])
+            prefixes[kind] = response[0][0]["output_ids"][:-1]
+        if not batch_sweep:
+            # A disabled or ignored replay option can look correct on an unchanged greedy prefix.
+            different = [2 if token == 1 else 1 for token in prefixes["primary"]]
+            _, preflight = execute(name, "preflight", "single", ["primary"], 0, [different])
+            if preflight is None:
+                return
+        for repeat in range(repeats):
+            for shape, mode, order in plan:
+                forced = None if batch_sweep else [prefixes[k] for k in order]
+                case, responses = execute(name, shape, mode, order, repeat, forced)
+                if responses is None:
+                    continue
+                for position, kind in enumerate(order):
+                    if not batch_sweep and kind != "primary":
+                        continue
+                    ref, anchor = anchors[kind]
+                    current = responses[position]
+                    check = dict(
+                        case=case["case"],
+                        instance=name,
+                        reference=ref,
+                        control="local_single",
+                        primary_position=order.index("primary"),
+                        same_prefill_batch=case["batch_evidence"]["same_prefill_batch"],
+                        **_diff(anchor, current, row_bytes, top_k),
+                    )
+                    if batch_sweep:
+                        check.update(
+                            batch_size=len(order),
+                            position=position,
+                            prompt=kind,
+                            request_id=prompts[kind]["request_id"],
+                            rid=current[0]["rid"],
+                        )
+                    else:
+                        # The last prediction is free, so only the forced tokens
+                        # are guaranteed to have matching logprob targets.
+                        deltas = [
+                            abs(a - b)
+                            for a, b in zip(
+                                anchor[0]["output_logprobs"][:-1], current[0]["output_logprobs"][:-1], strict=True
+                            )
+                        ]
+                        check.update(
+                            forced_logprob_deltas=deltas,
+                            max_forced_logprob_diff=max(deltas),
+                            free_token_equal=anchor[0]["output_ids"][-1] == current[0]["output_ids"][-1],
+                        )
+                    summary.append(check)
+
+    for name in servers:
+        measure(name)
+        versions = {r["weight_version"] for c in cases if c["instance"] == name for r in c.get("responses", [])}
+        checks = [s for s in summary if s["instance"] == name]
+        complete = len(versions) == 1 and len(checks) == repeats * expected
+        instances[name] = dict(
+            weight_versions=sorted(versions, key=str),
+            completed=complete,
+            consistent=complete and all(s["consistent"] for s in checks),
+        )
+    return dict(
+        fixed_prefix=not batch_sweep,
+        tokens=tokens,
+        repeats=repeats,
+        forced_tokens=0 if batch_sweep else tokens - 1,
+        instances=instances,
+        elapsed_s=time.perf_counter() - clock,
+        completed=all(s["completed"] for s in instances.values()),
+        consistent=all(s["consistent"] for s in instances.values()),
+        cases=cases,
+        errors=errors,
+        summary=summary,
+    )
+
+
 def run(
     endpoints,
     workload,
@@ -218,15 +355,22 @@ def run(
     transport="batch",
     request_id=None,
     max_seconds=240,
+    fixed_prefix=False,
+    batch_sweep=False,
 ):
-    """Run serial controls per instance. Compare the primary row, never its peer."""
+    """Compare the primary prompt, or every row for an unforced native batch sweep."""
+    if batch_sweep and (fixed_prefix or transport != "batch"):
+        raise ValueError("A batch sweep requires native batching without fixed prefixes")
+    local = fixed_prefix or batch_sweep
     if not isinstance(endpoints, dict):
         endpoints = {f"instance_{i}": url for i, url in enumerate(endpoints)}
     servers = {name: fast_lane_client._base(url) for name, url in endpoints.items()}
-    if len(servers) < 2 or len(set(servers.values())) != len(servers):
-        raise ValueError("Provide two or more distinct mixed-engine endpoints")
-    if type(tokens) is not int or tokens < 1 or type(repeats) is not int or repeats < 2:
-        raise ValueError("Use a positive token count and at least two repeats")
+    if not servers or (not local and len(servers) < 2) or len(set(servers.values())) != len(servers):
+        raise ValueError("Use distinct endpoints, at least two for cross-instance comparisons")
+    if type(tokens) is not int or tokens < 1 or type(repeats) is not int or repeats < (1 if local else 2):
+        raise ValueError("Use positive token and repeat counts, at least two repeats for cross-instance comparisons")
+    if fixed_prefix and not 2 <= tokens <= 257:
+        raise ValueError("Fixed-prefix probes require 2..257 output tokens")
     if transport not in ("batch", "parallel", "both") or not all(0 < t < math.inf for t in (timeout, max_seconds)):
         raise ValueError("Invalid transport or timeout")
     main, same, mixed = _prompts(workload, request_id)
@@ -235,6 +379,29 @@ def run(
         raise ValueError("Expected positive expert and layer counts")
     row_bytes = 4 * text_config["num_hidden_layers"] * top_k
     modes = ("batch", "parallel") if transport == "both" else (transport,)
+    if local:
+        prompts = {"primary": main, "same": same, "mixed": mixed}
+        if batch_sweep:
+            used = {p["request_id"] for p in prompts.values()}
+            others = [p for p in workload if p["request_id"] not in used]
+            # Prefer a new length, then distinct token content over a sibling session.
+            lengths = {len(p["input_ids"]) for p in prompts.values()}
+            inputs = [p["input_ids"] for p in prompts.values()]
+            prompts["fourth"] = max(
+                others, key=lambda p: (len(p["input_ids"]) not in lengths, p["input_ids"] not in inputs)
+            )
+        result = _local_probe(
+            servers, prompts, tokens, repeats, modes, row_bytes, top_k, timeout, max_seconds, batch_sweep
+        )
+        if batch_sweep:
+            result["batch_sweep"] = True
+        result["prompts"] = {
+            k: dict(
+                request_id=r["request_id"], length=len(r["input_ids"]), sha256=longtail_workload.digest(r["input_ids"])
+            )
+            for k, r in prompts.items()
+        }
+        return result
     plan = [("single", "single", None)]
     for mode in modes:
         plan.extend((("same", mode, same), ("mixed", mode, mixed)))
@@ -319,6 +486,13 @@ def main(argv=None):
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--max-seconds", type=float, default=240)
     parser.add_argument("--transport", choices=("batch", "parallel", "both"), default="batch")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--batch-sweep", action="store_true", help="Check every greedy row in native batches of 2, 3 and 4"
+    )
+    mode.add_argument(
+        "--fixed-prefix", action="store_true", help="Force n-1 tokens per row, compare locally on each endpoint"
+    )
     args = vars(parser.parse_args(argv))
     output = args.pop("output")
     if output.exists():

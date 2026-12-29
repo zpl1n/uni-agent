@@ -135,6 +135,7 @@ def run(args):
     services = pd_service.plan(args, args.output, fast_lane_layout=args.layout)
     info = {
         "layout": args.layout,
+        "stable_decode": dual and not getattr(args, "native_batching", False),
         "tp": 2,
         "concurrency": args.concurrency,
         "fast_concurrency": args.fast_concurrency,
@@ -179,6 +180,11 @@ def main(argv=None):
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--fast-concurrency", type=int, default=1)
     parser.add_argument("--verify-isolated", action="store_true", help="Check token, logprob and R3 parity at batch 1")
+    parser.add_argument(
+        "--native-batching",
+        action="store_true",
+        help="Use the original dual-engine batching and GBSA schedules as a control",
+    )
     parser.add_argument("--pairs", type=int, default=2, help="Alternate baseline-first and rules-first pairs")
     parser.add_argument("--rpc-host")
     parser.add_argument("--startup-timeout", type=int, default=1800)
@@ -193,6 +199,8 @@ def main(argv=None):
         mf_protocol="device_urma",
     )
     args = parser.parse_args(argv)
+    if args.native_batching and args.layout != "dual":
+        parser.error("--native-batching only applies to --layout dual")
     if not 1 <= args.fast_concurrency < args.concurrency:
         parser.error("Fast concurrency must be positive and leave capacity for the regular lane")
     if min(args.pairs, args.timeout, args.startup_timeout, args.threshold) <= 0 or not 2 <= args.concurrency <= 4:

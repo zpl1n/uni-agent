@@ -44,8 +44,8 @@ def test_single_request_parity(monkeypatch, fault):
             bench.verify_isolated(args, services, inputs, config)
 
 
-@pytest.mark.parametrize("layout,count", [("dual", 4), ("pd-fast", 8)])
-def test_layout_and_abba(tmp_path, monkeypatch, layout, count):
+@pytest.mark.parametrize("layout,count,native", [("dual", 4, False), ("dual", 4, True), ("pd-fast", 8, False)])
+def test_layout_and_abba(tmp_path, monkeypatch, layout, count, native):
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe", "text_config": {"vocab_size": 32000}}))
     (tmp_path / "model.safetensors.index.json").touch()
     pkg = tmp_path / "python" / "sglang"
@@ -104,6 +104,8 @@ def test_layout_and_abba(tmp_path, monkeypatch, layout, count):
         "--rpc-host",
         "127.0.0.1",
     ]
+    if native:
+        args.append("--native-batching")
     bench.main(args)
     assert order == ["rules", "baseline", "rules", "rules", "baseline"]
     assert len(seen) == count // 2 and seen["fast"]["role"] == "null"
@@ -112,6 +114,14 @@ def test_layout_and_abba(tmp_path, monkeypatch, layout, count):
         assert spec["env"]["ASCEND_RT_VISIBLE_DEVICES"] == devices
         assert cmd[cmd.index("--tp-size") + 1] == "2"
         assert cmd[cmd.index("--base-gpu-id") + 1] == str(2 * i)
+        assert cmd[cmd.index("--max-running-requests") + 1] == "4"
+        if layout == "dual" and not native:
+            assert cmd[cmd.index("--prefill-max-requests") + 1] == "1"
+            assert "--disable-overlap-schedule" in cmd
+            assert spec["env"]["SGLANG_NPU_QSA_BATCH_INVARIANT"] == "1"
+        else:
+            assert "--prefill-max-requests" not in cmd
+            assert "SGLANG_NPU_QSA_BATCH_INVARIANT" not in spec["env"]
     paired = json.loads((output / "comparison.json").read_text())["pairs"]
     assert len(paired) == 2 and all(p["same_outputs"] and p["compared_requests"] == 32 for p in paired)
     with pytest.raises(FileExistsError):
