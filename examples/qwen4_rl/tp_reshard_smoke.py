@@ -165,6 +165,16 @@ def run(args):
                 if not path.is_file():
                     raise FileNotFoundError(path)
     version = str(args.trained_step) if args.trained_dir is not None else secrets.token_hex(16)
+    rounds = getattr(args, "resident_rounds", 0)
+    if rounds < 0:
+        raise ValueError("Resident rounds cannot be negative")
+    if rounds:
+        if __package__:
+            from .tp_resident import run_resident
+        else:
+            from tp_resident import run_resident
+
+        return run_resident(args, version, ids)
     stages = []
     # Engine.shutdown tears down all descendants of its caller. Isolate ownership
     # and runtime globals in a fresh interpreter for each sequential engine.
@@ -195,6 +205,7 @@ def main():
     parser.add_argument("--input-ids", type=Path, help="Optional preflight prompt JSON instead of synthetic token IDs")
     parser.add_argument("--trained-dir", type=Path, help="Directory with tp2_a and tp2_b exported from the PDT actors")
     parser.add_argument("--trained-step", type=int, help="Published training version for both source snapshots")
+    parser.add_argument("--resident-rounds", type=int, default=0, help="Keep TP4 and both TP2 engines alive for N round trips")
     args = parser.parse_args()
     args.sglang_root = args.sglang_root.resolve()
     run(args)

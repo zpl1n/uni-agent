@@ -162,6 +162,12 @@ python -m examples.qwen4_rl.tp_reshard_smoke \
 - 恢复时传 `action="restore"`。TP2 读取一个 TP4 目录，TP4 还要传入第二个 TP2 目录 `replica_path`，两个副本逐位一致才可合并。[分片逻辑](https://github.com/zpl1n/sglang/blob/fc1dfb3133db1c846f5cff6a538981e5bfceba2f/python/sglang/srt/weight_sync/qwen4_reshard.py) 分别处理带门控的 Q、KV 副本、GDN、MoE、视觉塔、词表及复制参数。目标用原有存储写入并读回，刷新归一化与卷积缓存。
 - 验收使用 `verify_reference=True`。新实例先从相同 checkpoint 独立加载参考权重，再逐项对比从源快照计算出的分片，写入后逐位读回，比较恢复前后及同 TP 实例的贪心 token。任一 rank 出错就放弃该目标实例，所有阶段都通过才写成功报告。真实训练版本若已偏离初始 checkpoint，应以对应版本为参考。
 
+### 四卡常驻重分片
+
+在独立容器中给上面的实卡命令追加 `--resident-rounds 2`。同一组四张卡先各自启动两个 TP2 副本，再在这四张卡上启动一个 TP4 引擎。三个引擎预热后保持进程和通信组，按两个方向轮流承担推理，每个方向都实际导出、重排、逐位核对并写回权重。两组 TP2 并发操作。每张卡需要同时容纳两种布局的权重及运行时开销，默认限制为 8192 个 KV 缓存 token 和 4096 个上下文 token。
+
+`sessions` 记录初始 PID、调度进程、启动耗时与基线输出。每轮用 `operations` 核对进程身份，分别记录快照 RPC 及生成耗时。`forward_s` 从 TP4 导出开始到两个 TP2 均完成 4 个贪心 token，`reverse_s` 从两份 TP2 并发导出开始到 TP4 完成生成。两项都包含 CPU 快照和逐位校验，排除初始化与轮末文件清理。报告独立于重建模式。若提供训练版本，两份 TP2 原始快照必须保留到验收结束。
+
 ### 验证一次 PDT 更新后的权重
 
 在独占的八卡昇腾环境中，可以用同一个容器依次完成同步训练和重分片验收。运行前按下文准备依赖和镜像，设置 `MODEL` 指向 BF16 模型，`DEADLINE` 为带时区的 ISO 截止时间。
