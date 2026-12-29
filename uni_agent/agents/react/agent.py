@@ -13,6 +13,7 @@ from uni_agent.tools import ImageContent, TextContent, Toolbox, ToolContent, Too
 from ..base import Agent, AgentConfig, AgentResult, RequestSamplingConfig
 from ..registry import register_agent
 from .model import OpenAICompatibleChatModel, serialize_tool_content
+from .tool_pd_trace import ToolPDTrace, current_turn
 
 if TYPE_CHECKING:
     from uni_agent.sandbox import Sandbox
@@ -118,13 +119,18 @@ class ReActAgent(Agent):
             "total_tokens": 0,
         }
         termination_reason = "unknown"
+        trace = ToolPDTrace()
         try:
             async with toolbox.entered(retry=3, timeout=60):
                 if workdir is not None and "shell" in toolbox.names():
                     await toolbox.call("shell", {"command": f"cd -- {shlex.quote(workdir)}"})
                 for step_idx in range(1, cfg.max_steps + 1):
                     trajectory_info["steps"] = step_idx
-                    stop_reason = await self.step(cfg, model, toolbox, transcript, trajectory_info)
+                    with trace.turn() as turn:
+                        stop_reason = await self.step(cfg, model, toolbox, transcript, trajectory_info)
+                        if turn is not None:
+                            exhausted = stop_reason == "completed" and step_idx == cfg.max_steps
+                            turn.status = "max_steps" if exhausted else stop_reason
                     if stop_reason != "completed":
                         termination_reason = stop_reason
                         break
@@ -136,6 +142,7 @@ class ReActAgent(Agent):
             termination_reason = "unknown_error"
             trajectory_info["error"] = f"{type(exc).__name__}: {exc}"
         finally:
+            trace.close()
             await model.aclose()  # release the reused HTTP session
 
         logger.info(
@@ -165,6 +172,9 @@ class ReActAgent(Agent):
             transcript,
             sampling_params=cfg.sampling_params_override.sampling_params(),
         )
+        turn = current_turn.get()
+        if turn is not None:
+            turn.usage(gen_info.get("prompt_tokens"), gen_info.get("completion_tokens"))
         info["total_tokens"] = gen_info["prompt_tokens"] + gen_info["completion_tokens"]
         finish_reason = gen_info.get("finish_reason")
         logger.info(
@@ -197,7 +207,11 @@ class ReActAgent(Agent):
             fn = tool_call.get("function", {})
             name = fn.get("name", "")
             logger.info(f"🎬 ACTION ({name}):\n{fn.get('arguments')}")
+            if turn is not None:
+                turn.start_tool(name)
             tool_result = await toolbox.call(name, fn.get("arguments"), timeout=cfg.action_timeout)
+            if turn is not None:
+                turn.end_tool(tool_result.status)
             observation = format_observation(tool_result)
             shown = "".join(part.text if isinstance(part, TextContent) else "<image>" for part in observation)
             info["num_tool_calls"] += 1
