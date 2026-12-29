@@ -73,3 +73,37 @@ python -m tests.trainer.ppo.v1.test_windowed_fifo_tq_on_cpu
 ```
 
 预期三步累计派发 20、36、48 组，每步选中 32 条，最终 96 个不同轨迹键，无剩余组。该测试不包含优化器更新、跨池权重发布、在途迁移或训练与生成重叠。
+
+## 四卡对照实验
+
+将四张卡分为两个独立的 TP2 混合推理实例，使用同一个固定的 Qwen4 BF16 checkpoint。启动参数可参考 `pd_service.plan(..., fast_lane_layout="dual")`，两个实例都需启用 R3、关闭 Radix Cache，使用 token ID 请求。下面的入口连接已预热、无其他流量的两个服务，不负责启停服务。输出目录必须尚未创建。
+
+```bash
+python examples/qwen4_rl/fast_lane_study.py \
+  --regular-url "$REGULAR" --fast-url "$FAST" --config "$MODEL/config.json" \
+  --phase all --suite all --repeats 1 --output study
+```
+
+- `parity.json` 比较同一提示词在两个服务上单条、同长和异长请求下的结果。原生批请求和两个并发 HTTP 请求分别执行两次。记录首个分歧的 token 和 R3 行、公共前缀内的 logprob 最大绝对差，并区分专家集合变化与集合内排序变化。位置从 0 起算。Prefill 的时间戳相同不能证明 Decode 合批。
+- `matrix/summary.json` 中每个场景都有双普通实例 FIFO 基线和 Fast 并发上限为 1、2、3 的三组对照。总并发固定为 4，输入至少 256 token 的请求可进入 Fast，满载时允许回流。每种配置复用同一批请求。紧凑场景为 8 组中有 2 或 3 组长请求，长输出预算 64 或 128。默认场景为 16 组中有 2 组长请求，长输出预算 256。组数和其他预算也随场景改变，跨场景不能只归因于长请求占比。峰值是客户端在途数。
+- `--repeats` 仅控制性能矩阵。正式比较时增加重复数，检查 `valid`、`same_outputs` 和每轮配对结果。墙钟加速比按同场景基线耗时除以候选耗时计算。输出变化时只能比较固定 token 预算下的处理时间。
+
+## M4　分段交接验证
+
+`--phase handoffs` 测试两种方向，每个跨实例案例都配一个原实例分段对照。默认对 64、128、256 token 的输入各生成 16 个 token，在第 1、8、15 个输出之后交接。源请求先自然完成，交接的对象是已提交的 token 前缀。两种模式都需目标重新计算状态，尚无在途 KV 或线性注意力状态传输。
+
+1. `--recovery prefill` 把源输出追加到提示词，目标一次 Prefill 后只生成余下部分。
+2. `--recovery decode_replay` 要求两个服务使用锁定的 SGLang，设置 `SGLANG_ENABLE_QWEN4_REPLAY=1`、`--disable-overlap-schedule`、`--sampling-defaults openai` 及相同的显式 `--weight-version`。使用普通非投机、非 PD 的贪心采样，保持自动截断和自定义处理器关闭。目标只 Prefill 原始提示词，然后按顺序强制输出源端的前缀，随后恢复贪心生成。服务端限制前缀最多 256 个 token。
+
+```bash
+python examples/qwen4_rl/fast_lane_study.py \
+  --regular-url "$REGULAR" --fast-url "$FAST" --config "$MODEL/config.json" \
+  --phase handoffs --recovery decode_replay --policy-version "$VERSION" \
+  --output replay
+```
+
+回放前先在两个实例上分别强制与原结果不同的两个 token，再发普通请求复核约束已解除。任一检查失败均停止该轮。版本字段用于核对服务返回的版本标签，不能验证权重内容。`--policy-version` 同时传给交接实验和性能矩阵。使用默认预热客户端时，把服务端和实验参数都设成显式版本 `0`。
+
+设提示长为 p，已生成 k 个 token。源的前 k 个 token 与 logprob 保留，目标回放的前 k 个结果丢弃。目标第 p+k−1 行 R3 对应消费源端最后一个 token，这一行必须保留。关闭缓存时每次交接额外计算 p+k−1 个前向位置。对照请求的时间单独记录，`relay_s` 计源请求开始至目标返回，`handoff_gap_s` 只计两次请求间的客户端间隔。
+
+`handoffs.jsonl` 逐例记录请求、耗时和偏差。输出 ID 与 R3 必须完全相同，logprob 最大绝对差不超过 1e-4。数值偏差作为诊断结果记录，不会使已完整执行的实验进程退出失败。检查 `handoffs.json` 内的 `pass` 和 `committed`，后者只代表本进程的去重记录，未写入训练队列。
