@@ -87,7 +87,7 @@ def deployment(monkeypatch, tmp_path):
     monkeypatch.setattr(tool.pd_service, "running", running)
     monkeypatch.setattr(tool.pd_service, "check_alive", Mock())
     monkeypatch.setattr(tool.pd_service, "switch_request", switch)
-    monkeypatch.setattr(tool.pd_service, "wait_ready", lambda *args: run.ready.append(run.services["flex"]["role"]))
+    monkeypatch.setattr(tool.pd_service, "wait_switch_ready", lambda *args: run.ready.append(run.services["flex"]["role"]))
     monkeypatch.setattr(tool.probe_pd, "generate", generate)
     run.profile = Mock(return_value={"reuse": {"issues": []}})
     monkeypatch.setattr(tool.pd_profile, "summarize", run.profile)

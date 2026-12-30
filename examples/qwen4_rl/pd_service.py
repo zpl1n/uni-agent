@@ -15,6 +15,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
@@ -298,6 +299,39 @@ def switch_request(service, target, prepare, timeout):
     return result
 
 
+def wait_switch_ready(children, services, timeout):
+    """Validate each drained replica after commit, including both unchanged roles."""
+    deadline = time.monotonic() + timeout
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError(f"PD readiness timed out after {timeout}s")
+        return seconds
+
+    def probe(slot):
+        service = services[slot]
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        # Never retry an ambiguous generation. The server waits for this
+        # particular probe, even if a different scheduler message arrives.
+        url = service["url"]
+        with opener.open(url + "/health_generate?wait_for_probe=true", timeout=remaining()) as response:
+            if response.status != 200:
+                raise RuntimeError(f"Failed PD health probe for {slot}")
+        with opener.open(url + "/model_info", timeout=remaining()) as response:
+            if response.status != 200:
+                raise RuntimeError(f"Failed PD model info for {slot}")
+            info = json.load(response)
+        if info.get("served_model_name") != service["name"] or info.get("disaggregation_mode") != service["role"]:
+            raise RuntimeError(f"Unexpected service on {url} for {slot}")
+
+    check_alive(children)
+    with ThreadPoolExecutor(max_workers=len(children)) as pool:
+        list(pool.map(probe, children))
+    check_alive(children)
+    remaining()
+
+
 def switch_roles(children, services, changes, directory, epoch, timeout, *, timings=None):
     # Only called between completed paired probes. Preflight all participants
     # before the first mutation. On any failure the supervisor closes this run.
@@ -313,7 +347,7 @@ def switch_roles(children, services, changes, directory, epoch, timeout, *, timi
             if not prepare:
                 services[slot]["role"] = target
         boundaries.append(time.perf_counter_ns())
-    wait_ready(children, services, timeout)
+    wait_switch_ready(children, services, timeout)
     ended = time.perf_counter_ns()
     if timings is not None:
         # Only rebalance profiles a single flex process. Paired probes have

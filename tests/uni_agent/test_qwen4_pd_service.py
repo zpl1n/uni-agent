@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -13,6 +14,7 @@ from examples.qwen4_rl import pd_service as pd
 
 pytestmark = [pytest.mark.cpu, pytest.mark.level0]
 ARGS = ["--model", "/workspace/model", "--input-ids", "/workspace/prompt.json", "--rpc-host", "192.0.2.10"]
+SWITCH_PROBE = "health_generate?wait_for_probe=true"
 
 
 def test_preview_does_not_touch_devices_or_read_model(monkeypatch, capsys):
@@ -107,7 +109,10 @@ def supervisor(tmp_path, monkeypatch):
     for key in ("P_PID", "WEXITED", "WNOHANG", "WNOWAIT"):
         monkeypatch.setattr(pd.os, key, 1, raising=False)
     monkeypatch.setattr(pd.os, "waitid", Mock(return_value=None), raising=False)
-    monkeypatch.setattr(pd, "time", SimpleNamespace(sleep=Mock(), monotonic=Mock(side_effect=range(100)), perf_counter_ns=Mock(side_effect=range(100))))
+    clock = SimpleNamespace(
+        sleep=Mock(), monotonic=Mock(side_effect=range(100)), perf_counter_ns=Mock(side_effect=range(100))
+    )
+    monkeypatch.setattr(pd, "time", clock)
     monkeypatch.setenv("MC_FORCE_TCP", "true")
     monkeypatch.setattr(pd, "inputs", lambda args: ([10, 11], {"num_hidden_layers": 2, "num_experts_per_tok": 1}))
     names = {}
@@ -128,13 +133,15 @@ def supervisor(tmp_path, monkeypatch):
     def get(url, timeout):
         base, path = url.rsplit("/", 1)
         role, name = names[base]
-        if path == "health":
+        if path in ("health", SWITCH_PROBE):
             response = io.BytesIO()
             response.status = 200
             return response
         assert path == "model_info"
         data = {"served_model_name": name, "disaggregation_mode": "null" if role == "reference" else role}
-        return io.BytesIO(json.dumps(data).encode())
+        response = io.BytesIO(json.dumps(data).encode())
+        response.status = 200
+        return response
 
     opener = Mock()
     opener.open.side_effect = get
@@ -253,6 +260,8 @@ def test_switches_round_trip_without_restarting_children(monkeypatch, supervisor
 
     def respond(req, timeout):
         if isinstance(req, str):
+            if req.endswith("/health") or req.endswith("/" + SWITCH_PROBE):
+                assert req.endswith("/" + (SWITCH_PROBE if calls else "health"))
             return original(req, timeout)
         url, path = req.full_url.rsplit("/", 1)
         assert path == "pd_role_switch"
@@ -291,9 +300,102 @@ def test_switches_round_trip_without_restarting_children(monkeypatch, supervisor
     assert len(list(tmp_path.glob("*/result-*.json"))) == len(pairs)
 
 
+def test_switch_readiness_probes_all_live_slots_concurrently(monkeypatch):
+    roles = {"prefill": "prefill", "decode": "decode", "flex": "prefill"}
+    children = {slot: Mock() for slot in roles}
+    services = {
+        slot: {"url": f"http://{slot}", "name": f"run-{slot}", "role": role}
+        for slot, role in {**roles, "reference": "null"}.items()
+    }
+    barrier = threading.Barrier(len(children), timeout=5)
+    probes = []
+    events = []
+
+    def build(handler):
+        assert isinstance(handler, pd.urllib.request.ProxyHandler) and handler.proxies == {}
+        requests = []
+        probes.append(requests)
+
+        def get(url, timeout):
+            _, slot, path = url.rsplit("/", 2)
+            assert slot in children and 0 < timeout <= 10
+            requests.append((slot, path))
+            events.append(slot)
+            if path == SWITCH_PROBE:
+                barrier.wait()
+                response = io.BytesIO()
+            else:
+                assert path == "model_info"
+                info = dict(served_model_name=f"run-{slot}", disaggregation_mode=roles[slot])
+                response = io.BytesIO(json.dumps(info).encode())
+            response.status = 200
+            return response
+
+        return SimpleNamespace(open=get)
+
+    def alive(group):
+        assert group is children
+        events.append("alive")
+
+    monkeypatch.setattr(pd.urllib.request, "build_opener", build)
+    monkeypatch.setattr(pd, "check_alive", alive)
+    pd.wait_switch_ready(children, services, 10)
+    assert events[0] == events[-1] == "alive"
+    assert sorted(probes) == sorted([[(s, SWITCH_PROBE), (s, "model_info")] for s in children])
+
+
+@pytest.mark.parametrize("fault", ["status", "connection", "timeout", "overrun", "name", "role", "exit"])
+def test_switch_readiness_fails_without_retry(monkeypatch, fault):
+    children = {"flex": Mock()}
+    services = {"flex": dict(name="run-flex", role="prefill", url="http://flex")}
+    calls = []
+    now = 0.0
+
+    def get(url, timeout):
+        nonlocal now
+        path = url.rsplit("/", 1)[1]
+        calls.append(path)
+        if path == SWITCH_PROBE:
+            if fault == "connection":
+                raise ConnectionRefusedError()
+            now = 11.0 if fault == "timeout" else 3.0
+            response = io.BytesIO()
+            response.status = 503 if fault == "status" else 200
+            return response
+        assert path == "model_info"
+        assert 0 < timeout <= 7  # The first GET consumed three seconds of the shared budget.
+        if fault == "overrun":
+            now = 11.0
+        info = dict(
+            served_model_name="other" if fault == "name" else "run-flex",
+            disaggregation_mode="decode" if fault == "role" else "prefill",
+        )
+        response = io.BytesIO(json.dumps(info).encode())
+        response.status = 200
+        return response
+
+    def alive(group):
+        if fault == "exit" and "model_info" in calls:
+            raise RuntimeError("flex exited")
+
+    monkeypatch.setattr(pd, "check_alive", alive)
+    monkeypatch.setattr(pd, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(pd.urllib.request, "build_opener", lambda *args: SimpleNamespace(open=get))
+    expected = TimeoutError if fault in ("timeout", "overrun") else (RuntimeError, OSError)
+    with pytest.raises(expected):
+        pd.wait_switch_ready(children, services, 10)
+    assert calls == ([SWITCH_PROBE] if fault in ("status", "connection", "timeout") else [SWITCH_PROBE, "model_info"])
+
+
 def test_profile_switch_boundaries(monkeypatch, tmp_path):
     monkeypatch.setattr(pd, "check_alive", Mock())
-    monkeypatch.setattr(pd, "wait_ready", Mock())
+    monkeypatch.setattr(pd, "wait_ready", Mock(side_effect=AssertionError("startup probe during switch")))
+
+    def ready(children, services, timeout):
+        assert services["flex"]["role"] == "prefill"
+        assert pd.time.perf_counter_ns.call_count == 3  # Commit recorded, readiness window still open.
+
+    monkeypatch.setattr(pd, "wait_switch_ready", Mock(side_effect=ready))
     reply = dict(success=True, old_role="decode", new_role="prefill")
     monkeypatch.setattr(pd, "switch_request", Mock(return_value=reply))
     monkeypatch.setattr(pd.time, "perf_counter_ns", Mock(side_effect=[10, 21, 55, 62]))
@@ -301,6 +403,7 @@ def test_profile_switch_boundaries(monkeypatch, tmp_path):
     elapsed = pd.switch_roles(
         {"flex": Mock(pid=88)}, {"flex": {"role": "decode"}}, {"flex": "prefill"}, tmp_path, 1, 20, timings=samples
     )
+    pd.wait_switch_ready.assert_called_once()
     assert elapsed == 52 / 1e9
     assert samples == [dict(epoch=1, old_role="decode", new_role="prefill",
                             start_ns=10, prepare_end_ns=21, commit_end_ns=55, end_ns=62)]
