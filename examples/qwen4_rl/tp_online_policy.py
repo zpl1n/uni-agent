@@ -69,19 +69,39 @@ def plan(model, arm, *, tp, now, last_change, queue, pending, history, cfg, wait
     args = dict(
         prefills=4 // tp, now=now, last_change=last_change, queue=queue, pending=pending, history=history, drain_s=0.0
     )
-    base = cost.decide(model, "backlog", cfg, **args)
-    decision = base if arm == "backlog" else cost.decide(model, arm, cfg, **args)
+
+    def choose(name):
+        row = cost.decide(model, name, cfg, **args)
+        # A pending tool can release another wave. The one terminal restore
+        # must not be credited again at every intermediate TP2 boundary.
+        credit = row["keep_reserve_s"] if pending else 0.0
+        row["net_s"] -= credit
+        row["scenario_gains_s"] = [x - credit for x in row["scenario_gains_s"]]
+        row["keep_reserve_s"] -= credit
+        if row["net_s"] <= cfg.margin_s:
+            row["target"] = row["prefills"]
+        return row
+
+    base = choose("backlog")
+    if arm == "fixed2_pair":
+        if tp != 2:
+            raise ValueError("Fixed paired control requires TP2")
+        decision = dict(choose("predict"), target=2)
+    else:
+        decision = base if arm == "backlog" else choose(arm)
     target = 4 // decision["target"]
     wait = 0.0
     # Wait at most half one service interval, once per FIFO head, and
     # wake on the first tool completion. Never read an outstanding timer.
-    if arm == "predict" and not waited and target == tp == 2 and len(queue) == 1 and pending:
+    if arm in ("predict", "fixed2_pair") and not waited and target == tp == 2 and len(queue) == 1 and pending:
         head = [(0.0, *queue[0])]
         cap = 0.5 * model.finish(2, head)
         scenarios = cost._arrivals(pending, history, now, cfg)
         near = [arr[0][0] for arr in scenarios if arr and arr[0][0] <= cap]
         if len(near) > len(scenarios) / 2:
-            deadline = min(cap, max(near) + cfg.margin_s)
+            # The peer wakes this timer. Do not take a small-sample empirical
+            # quantile as a hard cutoff on an unobserved return.
+            deadline = cap
             gains = []
             for arr in scenarios:
                 work = head + arr
@@ -89,7 +109,9 @@ def plan(model, arm, *, tp, now, last_change, queue, pending, history, cfg, wait
                 gains.append(model.finish(2, work, pair=False) - model.finish(2, work, wake, pair=False))
             if sum(gains) / len(gains) > cfg.margin_s:
                 wait = deadline
-    return dict(**decision, target_tp=target, wait_s=wait, forecast_switch=target != 4 // base["target"])
+    return dict(
+        **decision, target_tp=target, wait_s=wait, forecast_switch=arm == "predict" and target != 4 // base["target"]
+    )
 
 
 def config(budget):

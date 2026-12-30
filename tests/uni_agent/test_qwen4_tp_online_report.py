@@ -46,6 +46,23 @@ def _runs(rounds=4):
     return runs
 
 
+def _with_control(times=(6, 6, 6, 6)):
+    runs = _runs(len(times))
+    for i, wall in enumerate(times):
+        first = dict(_event(2, "a.0"), pairing=dict(wait_s=0.125))
+        pair = dict(_event(2, "b.0", "a.1", changed=True), pairing=dict(wait_s=0.25))
+        runs.append(
+            dict(
+                arm="fixed2_pair",
+                round=i,
+                wall_s=wall,
+                events=[first, pair],
+                trajectories=[dict(uid="a", turns=2), dict(uid="b", turns=1)],
+            )
+        )
+    return runs
+
+
 class OnlineReportTest(unittest.TestCase):
     def test_wall_throughput_and_direction_counts(self):
         runs = _runs()
@@ -62,6 +79,51 @@ class OnlineReportTest(unittest.TestCase):
         pair = report["comparisons"]["vs_fixed2"]
         self.assertEqual(pair["gain"], 2 / 22)
         self.assertEqual((pair["wins"], pair["ties"], pair["losses"]), (3, 0, 1))
+        self.assertEqual((pred["forecast_layout_changes"], pred["paired_after_wait"], pred["waits"]), (4, 0, 0))
+        self.assertNotIn("vs_fixed2_pair", report["comparisons"])
+
+    def test_optional_paired_control_is_an_independent_comparison(self):
+        for times, beats in (
+            ((6, 6, 6, 4), True),
+            ((9, 9, 4, 4), False),
+            ((4, 4, 4, 4), False),
+            ((5, 5, 5, 5), False),
+        ):
+            with self.subTest(times=times):
+                report = summarize(_with_control(times), 4, paired_control=True)
+                self.assertTrue(report["success"])
+                self.assertEqual(report["best_fixed"], "fixed2")
+                self.assertEqual(report["beats_paired_fixed"], beats)
+                pair = report["comparisons"]["vs_fixed2_pair"]
+                self.assertEqual(pair["meets_target"], beats)
+                self.assertEqual(pair["gain"], (sum(times) - 20) / 20)
+                fixed = report["arms"]["fixed2_pair"]
+                self.assertEqual((fixed["waits"], fixed["wait_s"], fixed["paired_after_wait"]), (8, 1.5, 4))
+                self.assertEqual((fixed["interventions"], fixed["forecast_layout_changes"]), (4, 0))
+
+    def test_paired_control_requires_complete_and_consistent_samples(self):
+        one = summarize(_with_control((7,)), 1, paired_control=True)
+        self.assertFalse(one["beats_paired_fixed"])
+        runs = _with_control()
+        runs[-1]["events"][-1]["tokens"][0][0] += 1
+        report = summarize(runs, 4, paired_control=True)
+        self.assertEqual(report["status"], "inconsistent")
+        self.assertFalse(report["beats_paired_fixed"])
+        with self.assertRaises(ValueError):
+            summarize(_runs(), 4, paired_control=True)
+        with self.assertRaises(ValueError):
+            summarize(_with_control(), 4)
+
+    def test_paired_control_rejects_layout_changes_and_invalid_waits(self):
+        for wait in (-1, True, float("inf"), 6):
+            with self.subTest(wait=wait), self.assertRaises(ValueError):
+                runs = _with_control()
+                runs[-1]["events"][0]["pairing"]["wait_s"] = wait
+                summarize(runs, 4, paired_control=True)
+        runs = _with_control()
+        runs[-1]["events"].extend([_event(4, kind="switch"), _event(2, kind="restore")])
+        with self.assertRaisesRegex(ValueError, "Invalid layout"):
+            summarize(runs, 4, paired_control=True)
 
     def test_gains_alone_are_insufficient(self):
         for n in (1, 3, 5):

@@ -107,18 +107,46 @@ def calibrate(dispatch, ids, budget):
     return records
 
 
+def crosscheck(dispatch, ids, peer_ids):
+    """Replay a newline-sensitive prompt and each template on both TP2 lanes.
+
+    Keep cross-TP differences visible even for prompts outside the timed
+    workload. A same-TP difference between lanes is a dispatch failure.
+    """
+    prompts = {"first": ids, "newline": ids + [198], "peer": peer_ids}
+
+    def ask(tp, *names):
+        batch = [dict(rid="check-" + k, ids=prompts[k], budget=4) for k in names]
+        return dispatch(tp, batch, "diagnose")["tokens"]
+
+    tp4 = {k: ask(4, k)[0] for k in prompts}
+    dispatch(2, [], "diagnose")
+    tp2 = {k: ask(2, k)[0] for k in prompts}
+    for pair in (("first", "newline"), ("newline", "first"), ("first", "peer"), ("peer", "first")):
+        if ask(2, *pair) != [tp2[k] for k in pair]:
+            raise ValueError("TP2 singleton and swapped lanes disagree")
+    dispatch(4, [], "diagnose")
+    if any(ask(4, k)[0] != tp4[k] for k in prompts):
+        raise ValueError("TP4 changed after the online round trip")
+    matched = {k: tp4[k] == tp2[k] for k in prompts}
+    print("Crosscheck", matched, flush=True)
+    return dict(tp4=tp4, tp2=tp2, cross_tp_equal=matched, same_tp_stable=True)
+
+
 def measure(driver, args, runs_file):
     for kind in ("baseline", "verify", "verify", "warmup", "warmup"):
         driver.probe(kind)
+    audit_prompts = crosscheck(driver.dispatch, args.ids, args.peer_ids) if args.peer_ids else None
     probes = calibrate(driver.dispatch, args.ids, args.budget)
     model = policy.PairedCost(probes)
     runs = []
     for repeat in range(args.rounds):
         trace = queue.workload(args.seed + repeat, args.groups)
-        for arm in order(repeat):
-            if arm == "fixed2":
+        # Run the optional ablation after the balanced four-arm block.
+        for arm in order(repeat) + (["fixed2_pair"] if args.paired_control else []):
+            if arm in ("fixed2", "fixed2_pair"):
                 driver.dispatch(2, [], "placement")
-            row = queue.run(arm, repeat, trace, args.ids, args.budget, model, driver.dispatch)
+            row = queue.run(arm, repeat, trace, args.ids, args.budget, model, driver.dispatch, peer_ids=args.peer_ids)
             save(runs_file, row)
             runs.append(row)
             print(
@@ -126,15 +154,18 @@ def measure(driver, args, runs_file):
                 f"interventions={sum(e['intervention'] for e in row['events'])}",
                 flush=True,
             )
-            if arm == "fixed2":
+            if arm in ("fixed2", "fixed2_pair"):
                 driver.dispatch(4, [], "placement")
     for kind in ("verify", "verify"):
         driver.probe(kind)
     audit = evidence.probes(driver.probes, driver.ready)
-    summary = report.summarize(runs, args.rounds)
+    summary = report.summarize(runs, args.rounds, paired_control=args.paired_control)
     return dict(
         **summary,
         acceptance=audit,
+        prompt_audit=audit_prompts,
+        paired_control=args.paired_control,
+        peer_prompt_tokens=len(args.peer_ids) if args.peer_ids else len(args.ids) + 1,
         calibration=probes,
         scope="resident_pd_tool_replay",
         seed=args.seed,
@@ -150,6 +181,8 @@ def main():
     for name in ("model-path", "sglang-root", "input-ids", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--rpc-host", default=socket.gethostbyname(socket.gethostname()))
+    parser.add_argument("--peer-input-ids", type=Path, help="Second independent, fully formatted chat prompt")
+    parser.add_argument("--paired-control", action="store_true", help="Add a fixed TP2 arm with predictive pairing")
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--groups", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
@@ -160,6 +193,12 @@ def main():
         parser.error("Need eight dedicated Ascend devices")
     args.ids = json.loads(args.input_ids.read_text(encoding="utf-8"))
     pd.probe_pd.payload_for(args.ids, args.budget)
+    args.peer_ids = None
+    if args.peer_input_ids:
+        args.peer_ids = json.loads(args.peer_input_ids.read_text(encoding="utf-8"))
+        pd.probe_pd.payload_for(args.peer_ids, args.budget)
+        if args.peer_ids == args.ids or len(args.peer_ids) + 2 * (len(args.ids) + args.budget) > 1024:
+            parser.error("Need a distinct in-range peer prompt")
     if (
         args.rounds < 1
         or args.groups < 2

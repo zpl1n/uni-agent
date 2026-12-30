@@ -93,3 +93,38 @@ def test_charges_two_way_cost_and_cross_batch_retention():
     assert policy.plan(model, "backlog", **args)["target_tp"] == 4
     args.update(tp=2, queue=[])
     assert policy.plan(model, "backlog", **args)["target_tp"] == 2
+
+
+def test_template_crosscheck_and_matched_control():
+    device = Device()
+    audit = bench.crosscheck(device.dispatch, [32], [31, 31])
+    assert audit["same_tp_stable"] and all(audit["cross_tp_equal"].values())
+    model = policy.PairedCost(bench.calibrate(device.dispatch, [32], 4))
+    device.tp = 2
+    control = queue.run(
+        "fixed2_pair", 0, queue.workload(42, 4), [32], 4, model, device.dispatch, clock=device, peer_ids=[31, 31]
+    )
+    assert all(e["kind"] == "serve" and e["tp"] == 2 for e in control["events"])
+    assert any(e["pairing"] for e in control["events"])
+    first = next(e for e in control["events"] if len(e["rids"]) == 2)
+    assert first["inputs"] == list(map(queue.fingerprint, [[32], [31, 31]]))
+
+
+def test_midrun_reserve_does_not_reward_early_restore():
+    device = Device()
+    model = policy.PairedCost(bench.calibrate(device.dispatch, [32], 4))
+    history = queue.policy.History()
+    for duration in (0.85, 0.88, 0.90):
+        history.observe("lookup", duration, 1)
+    d = policy.plan(
+        model,
+        "predict",
+        tp=2,
+        now=1.0,
+        last_change=None,
+        queue=[(1, 4)],
+        pending=[queue.policy.Pending("lookup", 0.8, 5)],
+        history=history,
+        cfg=policy.config(4),
+    )
+    assert d["keep_reserve_s"] == 0.0 and d["target_tp"] == 2

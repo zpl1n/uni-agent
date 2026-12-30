@@ -54,19 +54,20 @@ class Tools:
             clock.sleep(delay)
 
 
-def run(arm, repeat, trace, ids, budget, model, dispatch, *, clock=time):
+def run(arm, repeat, trace, ids, budget, model, dispatch, *, clock=time, peer_ids=None):
     """The caller places fixed arms before entry. Dynamic arms start and end in TP4."""
     cfg = placement.config(budget)
     history = policy.History()
     events = []
     trajectories = []
-    tp = 2 if arm == "fixed2" else 4
+    tp = 2 if arm in ("fixed2", "fixed2_pair") else 4
     last_change = None
     start = clock.perf_counter()
     for group in trace:
         tools = Tools()
         # A distinct input for the other session also exercises lane routing.
-        contexts = {uid: list(ids) + ([198] if j else []) for j, uid in enumerate(group)}
+        second = peer_ids if peer_ids is not None else list(ids) + [198]
+        contexts = {uid: list(second if j else ids) for j, uid in enumerate(group)}
         turns = dict.fromkeys(group, 0)
         ready = deque(group)
         waited = False

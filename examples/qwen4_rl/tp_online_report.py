@@ -1,7 +1,8 @@
-"""Replay the four eight-card schedules and compare complete trajectories per wall second.
+"""Compare complete trajectories per wall second on eight devices.
 
 Switch counts exclude terminal restores, directional counts include them. Gains
 are fractions. Paired wins are a guard against outliers, not a significance test.
+The optional fixed TP2 control isolates the benefit of waiting for a peer.
 """
 
 import math
@@ -9,6 +10,7 @@ import re
 
 FIXED = ("fixed4", "fixed2")
 ARMS = (*FIXED, "backlog", "predict")
+PAIRED = "fixed2_pair"
 
 
 def _check(row):
@@ -64,10 +66,10 @@ def _replay(run, plan, evidence):
     arm, wall, events = run["arm"], _seconds(run), run.get("events")
     if not isinstance(events, list) or not events:
         raise ValueError("Missing event stream")
-    initial = tp = 2 if arm == "fixed2" else 4
+    initial = tp = 2 if arm in ("fixed2", PAIRED) else 4
     cursor = dict.fromkeys(plan, 0)
-    switches, restores, services = [], [], []
-    interventions = 0
+    switches, restores, services, waits = [], [], [], []
+    interventions = forecast_layout_changes = paired_after_wait = 0
     served = set()
     directions = {2: 0, 4: 0}
     for i, event in enumerate(events):
@@ -76,11 +78,20 @@ def _replay(run, plan, evidence):
         target, kind, changed = event.get("tp"), event.get("kind"), event.get("intervention")
         if type(target) is not int or target not in (2, 4):
             raise ValueError("Invalid TP")
-        if type(changed) is not bool or (changed and (arm != "predict" or kind == "restore")):
+        if type(changed) is not bool or (changed and (arm not in ("predict", PAIRED) or kind == "restore")):
             raise ValueError("Invalid forecast intervention")
         interventions += changed
         if not all(isinstance(event.get(k), list) for k in ("rids", "inputs", "tokens")):
             raise ValueError("Missing event payload")
+        pairing = event.get("pairing", False)
+        if pairing is not False:
+            if arm not in ("predict", PAIRED) or kind != "serve" or not isinstance(pairing, dict):
+                raise ValueError("Invalid pairing event")
+            wait = pairing.get("wait_s")
+            if type(wait) not in (int, float) or not math.isfinite(wait) or wait < 0:
+                raise ValueError("Invalid pairing wait")
+            waits.append(wait)
+            paired_after_wait += len(event["rids"]) == 2
         if kind == "serve":
             if target != tp or not 1 <= len(event["rids"]) <= 4 // tp:
                 raise ValueError("Wrong layout or lane count")
@@ -88,19 +99,20 @@ def _replay(run, plan, evidence):
             services.append(elapsed)
             served.add(tp)
         elif kind in ("switch", "restore"):
-            if arm in FIXED or target == tp or event["rids"] or event["inputs"] or event["tokens"]:
+            if arm in (*FIXED, PAIRED) or target == tp or event["rids"] or event["inputs"] or event["tokens"]:
                 raise ValueError("Invalid layout change")
             if kind == "restore" and (i != len(events) - 1 or target != initial):
                 raise ValueError("Invalid terminal restore")
             (switches if kind == "switch" else restores).append(elapsed)
+            forecast_layout_changes += kind == "switch" and changed
             tp = target
             directions[tp] += 1
         else:
             raise ValueError("Unknown event kind")
     if tp != initial or cursor != plan:
         raise ValueError("Incomplete trajectories or missing layout restoration")
-    if math.fsum(services + switches + restores) > wall + 1e-8:
-        raise ValueError("Run wall clock does not cover service, switches and restoration")
+    if math.fsum(services + switches + restores + waits) > wall + 1e-8:
+        raise ValueError("Run wall clock does not cover service, waits, switches and restoration")
     return dict(
         wall_s=wall,
         switches=len(switches),
@@ -111,6 +123,10 @@ def _replay(run, plan, evidence):
         tp4_to_tp2=directions[2],
         tp2_to_tp4=directions[4],
         interventions=interventions,
+        forecast_layout_changes=forecast_layout_changes,
+        waits=len(waits),
+        wait_s=math.fsum(waits),
+        paired_after_wait=paired_after_wait,
         intervention_rounds=int(interventions > 0),
         both_layout_rounds=int(len(served) == 2),
     )
@@ -152,7 +168,7 @@ def _aggregate(rows, n):
     return total
 
 
-def _compare(ref, pred, consistent):
+def _compare(ref, pred, eligible):
     # Both arms have the same validated trajectory count in every round.
     pairs = [(b - p) / p for b, p in zip(ref["wall_s_by_round"], pred["wall_s_by_round"], strict=True)]
     gain = (ref["wall_s"] - pred["wall_s"]) / pred["wall_s"]
@@ -164,20 +180,23 @@ def _compare(ref, pred, consistent):
         wins=wins,
         ties=ties,
         losses=len(pairs) - wins - ties,
-        meets_target=consistent and gain > 0 and wins > len(pairs) / 2,
+        meets_target=eligible and gain > 0 and wins > len(pairs) / 2,
     )
 
 
-def summarize(runs, rounds):
+def summarize(runs, rounds, *, paired_control=False):
     """Require exactly one run per arm per round and identical per-turn evidence."""
-    if type(rounds) is not int or rounds < 1 or not isinstance(runs, list) or len(runs) != len(ARMS) * rounds:
-        raise ValueError("Expected four runs for each requested round")
-    rows = {arm: {} for arm in ARMS}
+    if type(paired_control) is not bool:
+        raise ValueError("Expected a boolean paired control flag")
+    names = (*ARMS, PAIRED) if paired_control else ARMS
+    if type(rounds) is not int or rounds < 1 or not isinstance(runs, list) or len(runs) != len(names) * rounds:
+        raise ValueError(f"Expected {len(names)} runs for each requested round")
+    rows = {arm: {} for arm in names}
     plan, evidence = None, {}
     for run in runs:
         _check(run)
         arm, index = run.get("arm"), run.get("round")
-        if arm not in ARMS or type(index) is not int or not 0 <= index < rounds or index in rows[arm]:
+        if arm not in names or type(index) is not int or not 0 <= index < rounds or index in rows[arm]:
             raise ValueError("Invalid or duplicate arm and round")
         current = _plan(run)
         if plan is None:
@@ -205,7 +224,7 @@ def summarize(runs, rounds):
         status = "success"
     else:
         status = "target_not_met"
-    return dict(
+    result = dict(
         rounds=rounds,
         sufficient_samples=enough,
         best_fixed=min(FIXED, key=lambda name: arms[name]["wall_s"]),
@@ -216,3 +235,9 @@ def summarize(runs, rounds):
         success=status == "success",
         status=status,
     )
+    # A faster paired control must not change the original four-arm verdict.
+    if paired_control:
+        control = _compare(arms[PAIRED], pred, enough and not mismatches)
+        comparisons[f"vs_{PAIRED}"] = control
+        result["beats_paired_fixed"] = control["meets_target"]
+    return result
