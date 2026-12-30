@@ -54,3 +54,16 @@ python examples/qwen4_rl/tp_online_bench.py \
 可用 `--peer-input-ids "$PEER_JSON"` 传入第二个完整的聊天提示，替代首个提示末尾追加换行的合成变体。启动时会单独检查首个提示、换行变体和第二个提示。TP2 单通道、双通道和交换通道顺序的输出必须相同，原地往返前后的 TP4 输出也必须相同。不同 TP 宽度的输出分别记录在 `prompt_audit`，未参与计时的换行探针也会保留差异。正式请求仍须在全部组之间逐 token 一致。
 
 `--paired-control` 在每轮四组完成后加测固定 TP2，允许使用与预测组相同的工具返回预测和组批等待。它单列在 `comparisons.vs_fixed2_pair`，用 `beats_paired_fixed` 判断加入等队后是否仍有增益。该组固定排在每轮末尾，不能把它当作顺序平衡的对照。基础四组的 `success` 只反映相对立即派发的两种固定策略和按积压策略的整体收益。预测回切时如果仍有在途工具，不能提前把最终恢复 TP4 的成本抵扣为本次切换收益。
+
+### 对比原生 checkpoint
+
+有跨 TP 输出差异时，先复用这次实验的真实输入和生成历史，单独比对相同 TP 宽度下的输出。下例适用于每轮生成四个 token 且提供第二个完整提示的实验。请在原服务退出、八卡均空闲后执行。
+
+```bash
+python examples/qwen4_rl/tp_online_reference.py \
+  --model-path "$MODEL" --sglang-root "$SGLANG_ROOT" \
+  --input-ids "$PROMPT_JSON" --peer-input-ids "$PEER_JSON" \
+  --online-dir "$ONLINE_OUTPUT" --output "$NEW_OUTPUT"
+```
+
+该脚本直接从 checkpoint 加载一个 TP4 和两个独立的 TP2 引擎，不执行权重转换和 PD 传输。它按每条轨迹实际生成的 token 还原后续输入，验证输入摘要后去重，再用不同的首请求顺序检查两个 TP2 副本。每个引擎单独保存贪心 token、采样对数概率和可用的前三个候选分数。`reference.json` 中 `same_tp_mismatches` 按正式请求统计与相同 TP 原生引擎的输出差异，`native_divergences` 按去重后的输入统计两个原生 TP 宽度之间的差异。该诊断不改变在线对照的一致性判定。
