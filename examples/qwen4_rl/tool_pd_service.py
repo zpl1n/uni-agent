@@ -167,6 +167,14 @@ class _Backend:
             with self._lock:
                 self._switching = False
 
+    def begin_arm(self):
+        """Start tie-breaking from the same replica without reusing room IDs."""
+        with self._lock:
+            self._check()
+            if self._active or any(self._load.values()):
+                raise RuntimeError("Cannot reset routing with requests in flight")
+            self._last = dict.fromkeys(_SLOTS, 0)
+
     def _choose(self, role):
         slots = [s for s in _SLOTS if self.services[s]["role"] == role]
         return min(slots, key=lambda s: (self._load[s], self._last[s]))

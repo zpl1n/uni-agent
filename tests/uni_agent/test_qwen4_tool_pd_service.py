@@ -87,7 +87,9 @@ def deployment(monkeypatch, tmp_path):
     monkeypatch.setattr(tool.pd_service, "running", running)
     monkeypatch.setattr(tool.pd_service, "check_alive", Mock())
     monkeypatch.setattr(tool.pd_service, "switch_request", switch)
-    monkeypatch.setattr(tool.pd_service, "wait_switch_ready", lambda *args: run.ready.append(run.services["flex"]["role"]))
+    monkeypatch.setattr(
+        tool.pd_service, "wait_switch_ready", lambda *args: run.ready.append(run.services["flex"]["role"])
+    )
     monkeypatch.setattr(tool.probe_pd, "generate", generate)
     run.profile = Mock(return_value={"reuse": {"issues": []}})
     monkeypatch.setattr(tool.pd_profile, "summarize", run.profile)
@@ -114,6 +116,9 @@ def test_private_tp2_warmup_and_switches(deployment):
         assert len(secrets) == 3
         backend.warmup()
         assert backend.prefills == 1
+        room = backend._room
+        backend.begin_arm()
+        assert not any(backend._last.values()) and backend._room == room
         assert run.ready == ["prefill", "decode"]
         assert run.switches == [(role, flag) for role in run.ready for flag in (True, False)]
         assert len(run.calls) == 12
@@ -143,6 +148,8 @@ def test_nonblocking_pair_drains_before_switch(deployment):
             receipts = [backend.submit(str(i), [1], 1, event) for i, event in enumerate(events)]
             assert run.d_entered.wait(2) and all(event.wait(2) for event in events)
             assert not any(f.done() or f.cancel() for f in receipts)
+            with pytest.raises(RuntimeError, match="in flight"):
+                backend.begin_arm()
             with pytest.raises(RuntimeError, match="Drain"):
                 backend.switch(2)
             with pytest.raises(RuntimeError, match="four"):

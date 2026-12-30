@@ -69,7 +69,119 @@ def _fixture(backend="live"):
     return workload, runs
 
 
+def _batched():
+    workload, runs = _fixture()
+    for run in runs:
+        arm = run["arm"]
+        dynamic = arm in ("backlog", "predict")
+        initial = 2 if arm == "fixed_2p1d" else 1
+        first = 2 if dynamic else initial
+        second = 1 if arm == "backlog" else first
+        run.update(batches=[], changes=[], switches=2 if dynamic else 0, switch_s=0.5 if dynamic else 0)
+        for index, (start, end, inherited, used) in enumerate(
+            [(0, 2, initial, first), (2, run["wall_s"] - 0.25, first, second)]
+        ):
+            rows = run["trajectories"][index * 2 : index * 2 + 2]
+            run["batches"].append(
+                dict(
+                    index=index,
+                    request_ids=[r["request_id"] for r in rows],
+                    start_s=start,
+                    end_s=end,
+                    start_prefills=inherited,
+                    first_prefills=used,
+                    end_prefills=used,
+                )
+            )
+            for row in rows:
+                for i, turn in enumerate(row["turns"]):
+                    t = start + 0.5 * (i + 1)
+                    turn.update(submitted_s=t, generated_s=t + 0.25)
+                row["finished_s"] = start + 1.25
+            if dynamic:
+                restore = arm == "predict" and index == 1
+                run["changes"].append(
+                    dict(
+                        batch_index=index,
+                        at_s=end if restore else start,
+                        elapsed_s=0.25,
+                        old=inherited,
+                        new=3 - inherited,
+                        reason="restore" if restore else "pressure",
+                        forecast_changed=arm == "predict" and not restore and run["repeat"] != 0,
+                    )
+                )
+    return workload, runs
+
+
 class TestToolPdReport(unittest.TestCase):
+    def test_inherited_layout_requires_actual_first_dispatch_for_reuse(self):
+        workload, runs = _batched()
+        for run in runs:
+            run["decisions"] = [{"decision": {"target": 2, "backlog_target": 1}}]
+        result = summarize(workload, runs)
+        self.assertEqual(result["forecast_changed_repeats"], 2)
+        self.assertEqual(result["carried_boundaries"], dict(fixed_1p2d=0, fixed_2p1d=0, backlog=3, predict=3))
+        self.assertEqual(result["reused_boundaries"], dict(fixed_1p2d=0, fixed_2p1d=0, backlog=0, predict=3))
+        self.assertAlmostEqual(result["tool_floor_s"], 0.2)
+        self.assertEqual(result["arms"]["predict"]["trajectories"], 12)
+
+    def test_batches_must_match_across_arms_and_cannot_split_a_group(self):
+        workload, runs = _batched()
+        a, b = runs[0]["batches"]
+        runs[0]["batches"] = [dict(a, request_ids=a["request_ids"] + b["request_ids"], end_s=b["end_s"])]
+        with self.assertRaisesRegex(ValueError, "partition"):
+            summarize(workload, runs)
+        runs[0]["batches"] = [a, b]
+        b["request_ids"].insert(0, a["request_ids"].pop())
+        with self.assertRaisesRegex(ValueError, "complete groups"):
+            summarize(workload, runs)
+        del runs[0]["batches"]
+        with self.assertRaisesRegex(ValueError, "Mixed"):
+            summarize(workload, runs)
+
+    def test_inconsistent_batch_evidence_is_rejected(self):
+        for field, patch in (
+            ("run", dict(switches=1)),
+            ("run", dict(switch_s=0.25)),
+            ("run", dict(changes=[], switches=0, switch_s=0)),
+            ("batch", dict(index=True)),
+            ("batch", dict(start_s=2.1)),
+            ("batch", dict(end_s=8.1)),
+            ("batch", dict(request_ids=["b-1", "b-0"])),
+            ("batch", dict(start_prefills=1)),
+            ("batch", dict(first_prefills=1)),
+            ("batch", dict(end_prefills=1)),
+            ("pressure", dict(at_s=0.6)),
+            ("pressure", dict(old=2)),
+            ("pressure", dict(new=1)),
+            ("pressure", dict(forecast_changed=1)),
+            ("pressure", dict(batch_index=1)),
+            ("restore", dict(forecast_changed=True)),
+            ("restore", dict(at_s=7.7)),
+            ("restore", dict(at_s=7.8)),
+            ("restore", dict(reason="pressure")),
+            ("trajectory", dict(finished_s=3.1)),
+            ("trajectory", dict(finished_s=7.9)),
+            ("turn", dict(submitted_s=2.8)),
+            ("turn", dict(generated_s=2.9)),
+            ("turn", dict(submitted_s=float("nan"))),
+        ):
+            with self.subTest(field=field, patch=patch), self.assertRaises(ValueError):
+                workload, runs = _batched()
+                run = runs[-1]
+                trajectory = run["trajectories"][-1]
+                objects = dict(
+                    run=run,
+                    batch=run["batches"][-1],
+                    pressure=run["changes"][0],
+                    restore=run["changes"][1],
+                    trajectory=trajectory,
+                    turn=trajectory["turns"][-1],
+                )
+                objects[field].update(patch)
+                summarize(workload, runs)
+
     def test_whole_run_baseline_and_complete_trajectory_rate(self):
         workload, runs = _fixture()
         runs[1]["trajectories"].reverse()

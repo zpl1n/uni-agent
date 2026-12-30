@@ -12,12 +12,16 @@ from itertools import islice
 from pathlib import Path
 
 if __package__:
+    from . import tool_pd_calibration as calibration_pd
+    from . import tool_pd_cost as cost
     from . import tool_pd_policy as policy
     from . import tool_pd_report as report
     from . import tool_pd_workload as workload
     from .longtail_workload import digest
     from .tool_pd_service import live_backend
 else:
+    import tool_pd_calibration as calibration_pd
+    import tool_pd_cost as cost
     import tool_pd_policy as policy
     import tool_pd_report as report
     import tool_pd_workload as workload
@@ -83,15 +87,39 @@ class Simulator:
         return future
 
 
-def run_arm(backend, rows, arm, repeat, cfg, *, version, calibration, concurrency, poll_s):
+def run_arm(
+    backend,
+    rows,
+    arm,
+    repeat,
+    cfg,
+    *,
+    version,
+    calibration,
+    concurrency,
+    poll_s,
+    model=None,
+    groups_per_batch=None,
+):
     """The replay driver owns ground truth. Only dispatch-time data reaches the scheduler."""
+    if model is not None and model.concurrency != concurrency:
+        raise ValueError("PD calibration does not match dispatch concurrency")
+    group_size = len(rows) // 2 if groups_per_batch is None else groups_per_batch
+    if type(group_size) is not int or group_size < 1 or not rows or len(rows) % 2:
+        raise ValueError("Expected batches of complete groups")
+    if any(rows[i]["uid"] != rows[i + 1]["uid"] for i in range(0, len(rows), 2)):
+        raise ValueError("Group members must be adjacent")
     initial = 2 if arm == "fixed_2p1d" else 1
     backend.switch(initial)  # Untimed initial placement for every arm.
+    if hasattr(backend, "begin_arm"):
+        backend.begin_arm()
     dynamic = arm in ("predict", "backlog")
     history = policy.History()
     for sample in calibration:
         history.observe(*sample)
-    ready = deque(range(len(rows)))
+    ready = deque()
+    batches = []
+    cursor = 0
     prompts = [row["input_ids"].copy() for row in rows]
     traces = [
         dict(request_id=row["request_id"], uid=row["uid"], session_id=row["session_id"], version=version, turns=[])
@@ -103,7 +131,7 @@ def run_arm(backend, rows, arm, repeat, cfg, *, version, calibration, concurrenc
     drain_s = 0.0
     start = backend.clock()
 
-    def switch(target, reason):
+    def switch(target, reason, *, intervention=False):
         nonlocal last_change
         before, old = backend.clock(), backend.prefills
         backend.switch(target)
@@ -111,7 +139,15 @@ def run_arm(backend, rows, arm, repeat, cfg, *, version, calibration, concurrenc
             raise RuntimeError("Layout acknowledgement mismatch")
         last_change = backend.clock() - start
         changes.append(
-            dict(at_s=before - start, old=old, new=target, elapsed_s=backend.clock() - before, reason=reason)
+            dict(
+                at_s=before - start,
+                old=old,
+                new=target,
+                elapsed_s=backend.clock() - before,
+                reason=reason,
+                batch_index=len(batches) - 1,
+                forecast_changed=intervention,
+            )
         )
 
     def current(index):
@@ -159,6 +195,32 @@ def run_arm(backend, rows, arm, repeat, cfg, *, version, calibration, concurrenc
             for i, (_, began, step) in waiting.items()
             if step["tool"] is not None
         ]
+        if model is not None:
+            # At most one wave is in flight. Only service budgets already
+            # admitted by the driver can influence the remaining drain time.
+            drain = 0.0
+            if active:
+                duration = model.latency(
+                    backend.prefills,
+                    sum(len(prompts[i]) for i in active) / len(active),
+                    max(current(i)["budget"] for i in active),
+                    len(active),
+                )
+                drain = max(0.0, duration - (now - max(t for _, _, t in active.values())))
+            inputs = dict(
+                prefills=backend.prefills,
+                now=now,
+                last_change=last_change,
+                queue=[(len(prompts[i]), current(i)["budget"]) for i in ready],
+                drain_s=drain,
+                pending=pending,
+                history=history,
+            )
+            choice = cost.decide(model, arm, cfg, **inputs)
+            choice["backlog_target"] = (
+                cost.decide(model, "backlog", cfg, **inputs)["target"] if arm == "predict" else choice["target"]
+            )
+            return choice
         # Charge a conservative remaining service estimate for paired requests already launched.
         drain = max(
             (
@@ -189,12 +251,30 @@ def run_arm(backend, rows, arm, repeat, cfg, *, version, calibration, concurrenc
         )
         return choice
 
-    while ready or active or waiting:
+    while True:
         now = backend.clock() - start
         settle(now)
         if drain_start is not None and not active:
             drain_s += now - drain_start
             drain_start = None  # Recheck arrivals and the forecast before committing.
+        if not (active or waiting or ready):
+            if batches:
+                batches[-1].update(end_s=now, end_prefills=backend.prefills)
+            if cursor == len(rows):
+                break
+            # Reveal one ordered batch. Dwell, history and placement stay
+            # live, but no future group's shape goes into the decision.
+            end = min(len(rows), cursor + 2 * group_size)
+            ready.extend(range(cursor, end))
+            batches.append(
+                dict(
+                    index=len(batches),
+                    start_s=now if cursor else 0.0,
+                    start_prefills=backend.prefills,
+                    request_ids=[rows[i]["request_id"] for i in range(cursor, end)],
+                )
+            )
+            cursor = end
         if dynamic and drain_start is None and (ready or waiting):
             decision = choose(now)
             if (
@@ -210,9 +290,12 @@ def run_arm(backend, rows, arm, repeat, cfg, *, version, calibration, concurrenc
                 if active:
                     drain_start = now
                 else:
-                    switch(decision["target"], "pressure")
+                    switch(
+                        decision["target"], "pressure", intervention=decision["target"] != decision["backlog_target"]
+                    )
                     continue
         while ready and drain_start is None and len(active) < concurrency:
+            batches[-1].setdefault("first_prefills", backend.prefills)
             i = ready.popleft()
             key = f"{arm}-{repeat}-{rows[i]['request_id']}-{len(traces[i]['turns'])}"
             done = threading.Event()
@@ -237,6 +320,7 @@ def run_arm(backend, rows, arm, repeat, cfg, *, version, calibration, concurrenc
         changes=changes,
         decisions=decisions,
         trajectories=traces,
+        batches=batches,
     )
 
 
@@ -259,6 +343,12 @@ def main(argv=None):
     parser.add_argument("--min-gain", type=float, default=0, help="Minimum fractional improvement for both comparisons")
     parser.add_argument("--require-gain", action="store_true", help="Exit nonzero unless the live target is met")
     parser.add_argument("--groups", type=int, default=8)
+    parser.add_argument("--groups-per-batch", type=int, help="Keep the layout between batches within each arm")
+    models = parser.add_mutually_exclusive_group()
+    models.add_argument("--calibrate-pd", action="store_true", help="Measure both placements on independent probes")
+    models.add_argument("--pd-profile", type=Path, help="Use a saved profile for an offline scheduling replay")
+    parser.add_argument("--probe-shape", action="append", help="Independent calibration shape, e.g. 128x24")
+    parser.add_argument("--probe-samples", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--burst-delay-s", type=float, help="Tool time per call in the burst scenario (default 3)")
     inputs = parser.add_mutually_exclusive_group()
@@ -288,6 +378,24 @@ def main(argv=None):
     parser.add_argument("--timeout", type=float, default=300)
     args = parser.parse_args(argv)
     live = args.backend == "live"
+    if args.groups_per_batch is not None and args.groups_per_batch < 1:
+        parser.error("Expected positive groups per batch")
+    if args.calibrate_pd and not live or args.pd_profile and live:
+        parser.error("Measure on live services and replay saved profiles only in simulation")
+    if args.probe_shape and not args.calibrate_pd or args.probe_samples < 1:
+        parser.error("Probe shapes require live calibration and positive samples")
+    shapes = None
+    if args.calibrate_pd:
+        if any(v is not None for v in (args.prefill_tps, args.decode_tps, args.switch_cost_s)):
+            parser.error("Calibration replaces scalar service estimates")
+        try:
+            shapes = [tuple(map(int, pair.split("x"))) for pair in (args.probe_shape or ("128x24", "1176x8", "2208x8"))]
+        except ValueError:
+            parser.error("Expected calibration shapes like 128x24")
+        if len(set(shapes)) != len(shapes) or any(
+            len(s) != 2 or min(s) < 1 or sum(s) > args.context_length for s in shapes
+        ):
+            parser.error("Invalid calibration grid for this context length")
     if args.burst_delay_s is not None and args.scenario != "burst":
         parser.error("--burst-delay-s applies to --scenario burst")
     if args.calibration_dir and not args.trace_dir:
@@ -301,9 +409,9 @@ def main(argv=None):
         not args.model
         or not args.sglang_root
         or args.sim_switch_s is not None
-        or None in (args.prefill_tps, args.decode_tps, args.switch_cost_s)
+        or (not args.calibrate_pd and None in (args.prefill_tps, args.decode_tps, args.switch_cost_s))
     ):
-        parser.error("Live runs require a model, SGLang checkout and explicit service rate and switch cost estimates")
+        parser.error("Live runs require a model, SGLang checkout and calibration or explicit estimates")
     if not live and args.require_gain:
         parser.error("A simulation cannot certify a throughput improvement")
     defaults = policy.Config()
@@ -333,6 +441,9 @@ def main(argv=None):
         scenario="trace" if args.trace_dir else args.scenario or "mixed",
         seed=args.seed,
         groups=len(rows) // 2,
+        groups_per_batch=args.groups_per_batch or len(rows) // 2,
+        calibration_shapes=shapes,
+        probe_samples=args.probe_samples if args.calibrate_pd else None,
         burst_delay_s=burst_delay if args.scenario == "burst" else None,
         context_length=args.context_length,
         mf_protocol=args.mf_protocol if live else None,
@@ -347,11 +458,31 @@ def main(argv=None):
         min_gain=args.min_gain,
         order=[_order(i) for i in range(args.repeats)],
     )
-    _save(dest / "plan.json", manifest)
     runs = []
+    model = None
+    profile = json.loads(args.pd_profile.read_text(encoding="utf-8")) if args.pd_profile else None
     with live_backend(args, dest) if live else nullcontext() as service:
         if live:
             service.warmup()
+            if args.calibrate_pd:
+                profile = calibration_pd.calibrate(
+                    service,
+                    shapes=shapes,
+                    widths=sorted({1, min(2, args.concurrency), args.concurrency}),
+                    samples=args.probe_samples,
+                    version=args.policy_version,
+                    timeout=args.timeout,
+                    output=dest,
+                )
+        if profile is not None:
+            model = cost.ServiceModel(profile, args.concurrency)
+            _save(dest / "pd-profile.json", profile)
+            manifest["model"] = model.summary()
+            manifest["profile_sha256"] = digest(profile)
+            for key in ("prefill_tps", "decode_tps", "switch_cost_s"):
+                del manifest["config"][key]
+            print("Calibrated 1→2 / 2→1 costs (s)", model.cost, flush=True)
+        _save(dest / "plan.json", manifest)
         with (dest / "runs.jsonl").open("x", encoding="utf-8") as stream:
             for repeat, order in enumerate(manifest["order"]):
                 for arm in order:
@@ -366,6 +497,8 @@ def main(argv=None):
                         calibration=prior,
                         concurrency=args.concurrency,
                         poll_s=args.poll_s,
+                        groups_per_batch=args.groups_per_batch,
+                        model=model,
                     )
                     runs.append(rec)
                     print(json.dumps(rec, allow_nan=False), file=stream, flush=True)
@@ -374,11 +507,6 @@ def main(argv=None):
                 result = report.summarize(rows, runs, min_gain=args.min_gain)
     # Only publish a verdict after the live backend's registration checks have passed.
     result["scope"] = "fixed_weight_shape_replay" if live else "synthetic_service_times"
-    result["forecast_changed_repeats"] = sum(
-        any(d["decision"]["target"] != d["decision"]["backlog_target"] for d in rec["decisions"])
-        for rec in runs
-        if rec["arm"] == "predict"
-    )
     if result["success"] and result["forecast_changed_repeats"] <= args.repeats / 2:
         result.update(success=False, status="insufficient_forecast_effect")
     _save(dest / "summary.json", result)

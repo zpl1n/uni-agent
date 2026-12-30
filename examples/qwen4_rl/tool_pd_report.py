@@ -19,6 +19,7 @@ FIXED = ("fixed_1p2d", "fixed_2p1d")
 ARMS = (*FIXED, "backlog", "predict")
 MIN_REPEATS = 3
 LOGPROB_ATOL = 1e-4
+TIME_ATOL = 1e-8
 
 
 def _number(value):
@@ -151,6 +152,114 @@ def _check_timing(run, tool_floor_s):
         raise ValueError(f"Invalid timings or switch count for {run['arm']}")
 
 
+def _batch_intervals(ids, requests, traces, start, end):
+    """Reconstruct model occupancy and the earliest possible tool completions."""
+    intervals = []
+    for rid in ids:
+        due = start
+        for turn, planned in zip(traces[rid]["turns"], requests[rid]["turns"], strict=True):
+            submitted, generated = turn.get("submitted_s"), turn.get("generated_s")
+            if not _number(submitted) or not _number(generated) or submitted + TIME_ATOL < due or generated < submitted:
+                raise ValueError(f"Invalid generation timing for {rid}")
+            intervals.append((submitted, generated))
+            due = generated + planned["delay_s"]
+        finished = traces[rid].get("finished_s")
+        if not _number(finished) or finished + TIME_ATOL < due or finished > end + TIME_ATOL:
+            raise ValueError(f"Invalid final tool or batch completion for {rid}")
+    return intervals
+
+
+def _check_batches(run, requests):
+    """Validate an ordered partition and replay its acknowledged layout changes."""
+    batches, changes = run["batches"], run.get("changes")
+    if not isinstance(batches, list) or not batches or not isinstance(changes, list) or len(changes) != run["switches"]:
+        raise ValueError("Missing batches or inconsistent switch count")
+    ordered = list(requests)
+    traces = {row["request_id"]: row for row in run["trajectories"]}
+    initial = layout = 2 if run["arm"] == "fixed_2p1d" else 1
+    offset = cursor = 0
+    boundary = 0.0
+    plan = []
+    for index, batch in enumerate(batches):
+        _check_row(batch, "batch")
+        ids = batch.get("request_ids")
+        if (
+            type(batch.get("index")) is not int
+            or batch["index"] != index
+            or not isinstance(ids, list)
+            or not ids
+            or ids != ordered[offset : offset + len(ids)]
+            or len({requests[rid]["uid"] for rid in ids}) * 2 != len(ids)
+        ):
+            raise ValueError("Expected ordered batches of complete groups")
+        offset += len(ids)
+        plan.append(offset)
+        start, end = batch.get("start_s"), batch.get("end_s")
+        if (
+            not _number(start)
+            or not _number(end)
+            or abs(start - boundary) > TIME_ATOL
+            or end <= start
+            or end > run["wall_s"] + TIME_ATOL
+            or any(type(batch.get(f"{k}_prefills")) is not int for k in ("start", "first", "end"))
+            or batch["start_prefills"] != layout
+        ):
+            raise ValueError("Invalid batch boundary or inherited layout")
+        intervals = _batch_intervals(ids, requests, traces, start, end)
+        first_at = min(intervals)[0]
+        first_layout = end_layout = layout
+        available = start
+        while cursor < len(changes):
+            change = changes[cursor]
+            _check_row(change, "switch")
+            if type(change.get("batch_index")) is not int or change["batch_index"] != index:
+                break
+            cursor += 1
+            at, elapsed = change.get("at_s"), change.get("elapsed_s")
+            reason, changed = change.get("reason"), change.get("forecast_changed")
+            if (
+                not _number(at)
+                or not _number(elapsed)
+                or elapsed < 0
+                or at + TIME_ATOL < available
+                or type(change.get("old")) is not int
+                or type(change.get("new")) is not int
+                or change["old"] != layout
+                or change["new"] != 3 - layout
+                or reason not in ("pressure", "restore")
+                or type(changed) is not bool
+                or (changed and (run["arm"] != "predict" or reason != "pressure"))
+            ):
+                raise ValueError("Invalid switch chain or forecast attribution")
+            available = at + elapsed
+            if reason == "restore":
+                if (
+                    index != len(batches) - 1
+                    or cursor != len(changes)
+                    or at + TIME_ATOL < end
+                    or available > run["wall_s"] + TIME_ATOL
+                    or change["new"] != initial
+                ):
+                    raise ValueError("Invalid or uncharged final restoration")
+                layout = initial
+                break
+            if available > end + TIME_ATOL or any(
+                lo + TIME_ATOL < available and hi > at + TIME_ATOL for lo, hi in intervals
+            ):
+                raise ValueError("Pressure switch outside batch or during generation")
+            layout = end_layout = change["new"]
+            if available <= first_at + TIME_ATOL:
+                first_layout = layout
+        if batch["first_prefills"] != first_layout or batch["end_prefills"] != end_layout:
+            raise ValueError("Incorrect first dispatch or final batch layout")
+        boundary = end
+    if offset != len(requests) or cursor != len(changes) or layout != initial:
+        raise ValueError("Incomplete batches, switch chain or layout restoration")
+    if abs(math.fsum(c["elapsed_s"] for c in changes) - run["switch_s"]) > TIME_ATOL:
+        raise ValueError("Inconsistent switch duration")
+    return plan
+
+
 def _aggregate(rows, n):
     wall = math.fsum(row["wall_s"] for row in rows)
     total = len(rows) * n
@@ -198,7 +307,12 @@ def summarize(workload: list[dict], runs: list[dict], *, min_gain: float = 0.0) 
         raise ValueError("No runs to compare")
     # Tools from different sessions may overlap. Within each session every
     # delay, including a terminal submit, lies on its serial execution path.
-    tool_floor_s = max(math.fsum(turn["delay_s"] for turn in row["turns"]) for row in workload)
+    delays = [math.fsum(turn["delay_s"] for turn in row["turns"]) for row in workload]
+    tool_floor_s = max(delays)
+    plan = None
+    carried = dict.fromkeys(ARMS, 0)
+    reused = dict.fromkeys(ARMS, 0)
+    changed_repeats = 0
     sha = digest(workload)
     batches = {arm: {} for arm in ARMS}
     evidence = {}
@@ -217,6 +331,21 @@ def summarize(workload: list[dict], runs: list[dict], *, min_gain: float = 0.0) 
             raise ValueError("Mixed workloads, policy versions or backends")
         _check_timing(run, tool_floor_s)
         max_diff = max(max_diff, _check_trajectories(run, requests, evidence))
+        if ("batches" in run) != ("batches" in runs[0]):
+            raise ValueError("Mixed legacy and batched runs")
+        if "batches" in run:
+            partition = _check_batches(run, requests)
+            if plan is None:
+                plan = partition
+                tool_floor_s = math.fsum(max(delays[a:b]) for a, b in zip([0, *plan[:-1]], plan, strict=True))
+            elif partition != plan:
+                raise ValueError("Mismatched batch partitions")
+            if arm not in FIXED:
+                for batch in run["batches"][1:]:
+                    if batch["start_prefills"] != 1:
+                        carried[arm] += 1
+                        reused[arm] += batch["first_prefills"] == batch["start_prefills"]
+            changed_repeats += any(c["forecast_changed"] for c in run["changes"])
         batches[arm][repeat] = run
 
     repeats = len(batches["predict"])
@@ -251,6 +380,9 @@ def summarize(workload: list[dict], runs: list[dict], *, min_gain: float = 0.0) 
         arms=arms,
         comparisons=comparisons,
         max_abs_logprob_diff=max_diff,
+        forecast_changed_repeats=changed_repeats,
+        carried_boundaries=carried,
+        reused_boundaries=reused,
         status=status,
         success=status == "success",
     )
