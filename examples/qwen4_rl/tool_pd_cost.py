@@ -26,6 +26,9 @@ class ServiceModel:
             n, m, width = (row[k] for k in ("prompt_tokens", "budget", "batch"))
             if slot not in (1, 2) or any(type(v) is not int or v <= 0 for v in (n, m, width)):
                 raise ValueError("Invalid PD probe shape")
+            if width > concurrency or "concurrency" in row:
+                if width != 2 * concurrency or row.get("concurrency") != concurrency:
+                    raise ValueError("Mismatched rolling PD concurrency")
             if not _positive(row["wall_s"]) or not 0 < row["p_span_s"] <= row["wall_s"]:
                 raise ValueError("Invalid PD probe interval")
             samples[slot, n, m, width].append(row["wall_s"])
@@ -75,8 +78,12 @@ class ServiceModel:
         must pay its own service time, not the full burst cost a second time.
         """
         end = available
-        for i in range(0, len(work), self.concurrency):
-            wave = work[i : i + self.concurrency]
+        # A measured rolling cohort can be wider than the admission limit.
+        # The endpoint is the last completion with slots refilled, not the
+        # sum of two waves separated by an artificial drain.
+        cohort = self.widths[-1]
+        for i in range(0, len(work), cohort):
+            wave = work[i : i + cohort]
             start = end
             for j, (at, _, _) in enumerate(wave):
                 if j and at == wave[j - 1][0]:
@@ -123,16 +130,17 @@ def decide(model, arm, cfg, *, prefills, now, last_change, queue, drain_s, pendi
     arrivals = _arrivals(pending, history, now, cfg) if arm == "predict" else [[]]
     other = 3 - prefills
     forward = model.cost[prefills, other]
-    # A move away from the initial layout incurs a final return obligation.
-    # Leaving 2P1D already pays for that return; never bill a third move.
-    reserve = model.cost[other, prefills] if other == 2 else 0.0
+    # Both alternatives must end in the initial placement. If we already
+    # have 2P, keeping it defers the same return that moving would pay now.
+    keep_reserve = model.cost[2, 1] if prefills == 2 else 0.0
+    reserve = model.cost[2, 1] if other == 2 else 0.0
     ready = [(0.0, n, m) for n, m in queue]
     gains = []
     for future in arrivals:
         work = ready + future
         keep = model.finish(prefills, work)
         move = model.finish(other, work, drain_s + forward)
-        gains.append(keep - move - reserve)
+        gains.append(keep + keep_reserve - move - reserve)
     net = sum(gains) / len(gains)
     head = ready[: model.concurrency]
     penalty = model.finish(other, head) - model.finish(prefills, head)
@@ -147,6 +155,7 @@ def decide(model, arm, cfg, *, prefills, now, last_change, queue, drain_s, pendi
         scenario_gains_s=gains,
         forward_s=forward,
         return_reserve_s=reserve,
+        keep_reserve_s=keep_reserve,
         hidden_switch_s=min(forward, first) if not ready and not drain_s else 0.0,
         forecast_returns=len(future) / len(arrivals),
         forecast_p_tokens=sum(x[1] for x in future) / len(arrivals),

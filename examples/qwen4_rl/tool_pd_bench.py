@@ -349,6 +349,7 @@ def main(argv=None):
     models.add_argument("--pd-profile", type=Path, help="Use a saved profile for an offline scheduling replay")
     parser.add_argument("--probe-shape", action="append", help="Independent calibration shape, e.g. 128x24")
     parser.add_argument("--probe-samples", type=int, default=3)
+    parser.add_argument("--calibrate-rolling", action="store_true", help="Measure two waves with continuous refill")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--burst-delay-s", type=float, help="Tool time per call in the burst scenario (default 3)")
     inputs = parser.add_mutually_exclusive_group()
@@ -384,6 +385,8 @@ def main(argv=None):
         parser.error("Measure on live services and replay saved profiles only in simulation")
     if args.probe_shape and not args.calibrate_pd or args.probe_samples < 1:
         parser.error("Probe shapes require live calibration and positive samples")
+    if args.calibrate_rolling and not args.calibrate_pd:
+        parser.error("Rolling measurements require live PD calibration")
     shapes = None
     if args.calibrate_pd:
         if any(v is not None for v in (args.prefill_tps, args.decode_tps, args.switch_cost_s)):
@@ -444,6 +447,7 @@ def main(argv=None):
         groups_per_batch=args.groups_per_batch or len(rows) // 2,
         calibration_shapes=shapes,
         probe_samples=args.probe_samples if args.calibrate_pd else None,
+        calibrate_rolling=args.calibrate_rolling,
         burst_delay_s=burst_delay if args.scenario == "burst" else None,
         context_length=args.context_length,
         mf_protocol=args.mf_protocol if live else None,
@@ -470,6 +474,7 @@ def main(argv=None):
                     shapes=shapes,
                     widths=sorted({1, min(2, args.concurrency), args.concurrency}),
                     samples=args.probe_samples,
+                    rolling=args.calibrate_rolling,
                     version=args.policy_version,
                     timeout=args.timeout,
                     output=dest,

@@ -115,6 +115,59 @@ def test_paired_calibration_excludes_cold_switches_and_prepares_once(tmp_path):
         assert r["d_span_s"] == pytest.approx(r["wall_s"] - min(expected))
 
 
+class RollingService(FakeService):
+    def submit(self, key, ids, budget, prefill_done):
+        assert len(self.jobs) < 4
+        future = super().submit(key, ids, budget, prefill_done)
+        # Request 3 completes first. Waiting on request 0 would waste a slot.
+        if "-rolling-" in key:
+            p, _, f, event, m = self.jobs[-1]
+            ordinal = len(self.waves[-1]) - 1
+            delay = 0.16 - ordinal * 0.03 if ordinal < 4 else 0.11
+            self.jobs[-1] = (p, self.now + delay, f, event, m)
+        return future
+
+
+def test_rolling_probes_refill_completed_slots_in_fifo_order(tmp_path):
+    service = RollingService()
+    rows = run(service, tmp_path, rolling=True)["probes"]
+    assert rows == [json.loads(line) for line in (tmp_path / "probes.jsonl").read_text().splitlines()]
+    assert len(rows) == len(service.waves) == 36
+    paired = {}
+    for row, wave in zip(rows, service.waves, strict=True):
+        if row["batch"] <= 4:
+            assert "concurrency" not in row
+            continue
+        assert row["batch"] == len(wave) == 8 and row["concurrency"] == 4
+        assert row["sample"] >= 0 and len(row["prefill_done_s"]) == 8
+        start = wave[0][0]
+        offsets = [at - start for at, _, _ in wave]
+        assert offsets[:4] == [0.0] * 4
+        for at, due in zip(offsets[4:], (0.07, 0.10, 0.13, 0.16), strict=True):
+            assert due - 1e-9 <= at <= due + 0.005 + 1e-9
+        assert row["wall_s"] == pytest.approx(offsets[-1] + 0.11)
+        prompts = [tuple(ids) for _, ids, _ in wave]
+        key = row["sample"], row["prompt_tokens"], row["budget"]
+        assert paired.setdefault(key, prompts) == prompts
+    assert len(paired) == 4
+
+
+@pytest.mark.parametrize("defect", ["missing_p", "short", "version", "error", "timeout"])
+def test_rolling_refill_failure_never_publishes_partial_probe(tmp_path, defect):
+    class BrokenRefill(RollingService):
+        def submit(self, key, ids, budget, prefill_done):
+            if "-rolling-" in key and key.endswith("-4"):
+                self.defect = defect
+            return super().submit(key, ids, budget, prefill_done)
+
+    service = BrokenRefill()
+    with pytest.raises((RuntimeError, ValueError, TimeoutError)):
+        run(service, tmp_path, rolling=True)
+    assert service.switches == [2, 1]
+    rows = [json.loads(line) for line in (tmp_path / "probes.jsonl").read_text().splitlines()]
+    assert rows and not any("concurrency" in row for row in rows)
+
+
 @pytest.mark.parametrize("defect", ["timeout", "version", "short", "missing_p", "switch", "error"])
 def test_failed_calibration_stops_without_reconfiguring_inflight_requests(tmp_path, defect):
     service = FakeService(defect)
@@ -131,6 +184,7 @@ def test_failed_calibration_stops_without_reconfiguring_inflight_requests(tmp_pa
         dict(shapes=[(1, 0)]),
         dict(widths=[1, 1]),
         dict(widths=[5]),
+        dict(rolling="False"),
         dict(samples=0),
         dict(timeout=float("nan")),
         dict(version="default"),

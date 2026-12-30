@@ -59,6 +59,11 @@ def test_directional_costs_charge_one_round_trip_and_hide_forward_only():
     assert choice(queue=[(100, 8)] * 4, pending=[])["net_s"] == pytest.approx(1.5)
     reverse = choice(prefills=2)
     assert reverse["forward_s"] == 0.3 and reverse["return_reserve_s"] == 0
+    assert reverse["keep_reserve_s"] == 0.3
+    assert choice(prefills=2, pending=[])["net_s"] == pytest.approx(0.0)
+    hidden = choice(prefills=2, pending=[policy.Pending("lookup", 0, 40)])
+    assert hidden["net_s"] == pytest.approx(0.3)
+    assert hidden["target"] == 1
     assert choice(drain_s=5)["target"] == 1
     assert choice(last_change=3.5)["target"] == 1
 
@@ -101,3 +106,27 @@ def test_paired_replay_retains_layout_between_batches(tmp_path):
             assert [x["reason"] for x in run["changes"]] == ["pressure", "restore"]
             assert run["batches"][0]["end_prefills"] == run["batches"][1]["first_prefills"] == 2
             assert run["changes"][1]["batch_index"] == 1
+
+
+def test_continuous_refill_replaces_two_drained_waves():
+    data = profile()
+    work = [(0, 100, 8)] * 8
+    assert cost.ServiceModel(data, 4).finish(1, work) == 8
+    for p, span in [(1, 6.5), (2, 3.5)]:
+        data["probes"].append(
+            dict(prefills=p, prompt_tokens=100, budget=8, sample=0, batch=8, concurrency=4, wall_s=span, p_span_s=2)
+        )
+    model = cost.ServiceModel(data, 4)
+    assert model.concurrency == 4
+    assert model.finish(1, work) == 6.5
+    assert model.finish(2, work) == 3.5
+    assert model.finish(1, work[:6]) == 5.25
+    assert model.finish(1, [*work[:4], *[(5, 100, 8)] * 4]) == 9
+    data["probes"][-1]["concurrency"] = 8
+    with pytest.raises(ValueError, match="rolling"):
+        cost.ServiceModel(data, 4)
+
+
+def test_rolling_requires_live_calibration(tmp_path):
+    with pytest.raises(SystemExit):
+        bench.main(["--output", str(tmp_path / "run"), "--calibrate-rolling"])
