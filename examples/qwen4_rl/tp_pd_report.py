@@ -5,6 +5,7 @@ from statistics import fmean, median
 
 _SLOTS = ("regular", "fast")
 _TOLERANCE_S = 1e-3
+_TRANSFER_TARGET_S = 0.5
 
 
 def _integer(value, expected):
@@ -47,46 +48,63 @@ def _phase(engine, name):
     return [s["result"] for s in statuses], max(s["seconds"] for s in statuses)
 
 
-def _pids(engine):
+def _pids(engine, strided):
     members, _ = _phase(engine, "participants")
     for rank, member in enumerate(members):
+        pair, lane = divmod(rank, 2)
         if (
             not _positive(member.get("pid"))
             or not _integer(member.get("rank"), rank)
-            or not _integer(member.get("replica"), rank // 2)
-            or not _integer(member.get("local_rank"), rank % 2)
+            or not _integer(member.get("replica"), lane if strided else pair)
+            or not _integer(member.get("local_rank"), pair if strided else lane)
         ):
             raise ValueError("Incorrect scheduler or TP subgroup membership")
     return tuple(member["pid"] for member in members)
 
 
-def _weights(engine, tp, verify, inventory):
+def _weights(engine, tp, verify, inventory, strided):
     shards, elapsed = _phase(engine, "transfer")
     for rank, shard in enumerate(shards):
         if (
             not _integer(shard.get("source_tp"), 8 // tp)
             or not _integer(shard.get("target_tp"), tp)
-            or not _integer(shard.get("target_rank"), rank % tp)
+            or not _integer(shard.get("target_rank"), rank // 2 if strided and tp == 2 else rank % tp)
             or shard.get("verify") is not verify
             or shard.get("verify_reference") is not (verify and tp == 4)
+            or shard.get("strided", False) is not strided
         ):
             raise ValueError("Unexpected transfer direction, rank or verification mode")
-        counts = {k: shard.get(k) for k in ("param_count", "gather_calls")}
+        # Only count payload collectives. Verification may also compare the
+        # TP2 replicas, but the reverse layout must be written from local data.
+        traffic = ("gather_calls", "gather_bytes", "wire_bytes") if strided else ("gather_calls",)
+        counts = {k: shard.get(k) for k in ("param_count", *traffic)}
+        local = strided and tp == 4
         if (
             not _positive(shard.get("bytes_written"))
-            or not all(_positive(v) for v in counts.values())
+            or not _positive(counts["param_count"])
+            or not all(_integer(counts[k], 0) if local else _positive(counts[k]) for k in traffic)
             or inventory.setdefault(tp, counts) != counts
         ):
             raise ValueError("Inconsistent weight inventory or AllGather calls")
+        if strided:
+            pipelined = shard.get("pipelined")
+            if (
+                type(pipelined) is not bool
+                or (local and pipelined)
+                or (not local and not verify and not pipelined)
+                or counts["wire_bytes"] < counts["gather_bytes"]
+            ):
+                raise ValueError("Invalid strided transfer pipeline or payload size")
         if "elapsed_s" in shard and _duration(shard["elapsed_s"]) > engine["transfer"][rank]["seconds"] + _TOLERANCE_S:
             raise ValueError("Weight transfer exceeds rank timing")
     return elapsed
 
 
-def _pd(engine, tp, slot, baseline, verify):
+def _pd(engine, tp, slot, baseline, verify, strided):
     rows, elapsed = _phase(engine, "pd")
     for rank, row in enumerate(rows):
-        prefill = (slot == "regular") == (tp == 4 or rank >= 2)
+        second_replica = rank % 2 == 1 if strided else rank >= 2
+        prefill = (slot == "regular") == (tp == 4 or second_replica)
         steps = 1 if prefill else 4
         if (
             row.get("role") != ("prefill" if prefill else "decode")
@@ -109,8 +127,10 @@ def _stats(values):
     return dict(mean=fmean(values), median=median(values), min=min(values), max=max(values))
 
 
-def summarize(records, rounds, baseline):
+def summarize(records, rounds, baseline, *, strided=False):
     """Validate every transition, excluding warmup and both verification pairs from timing."""
+    if type(strided) is not bool:
+        raise ValueError("Expected a boolean strided mode")
     if type(rounds) is not int or rounds < 1 or not isinstance(records, list) or len(records) != 1 + 2 * (rounds + 3):
         raise ValueError("Expected baseline, verification, warmup, timed pairs and final verification")
     _tokens(baseline, 4)
@@ -130,12 +150,12 @@ def summarize(records, rounds, baseline):
         for slot in _SLOTS:
             engine = engines[slot]
             _check_order(engine, sequence, tp)
-            pids.extend(_pids(engine))
+            pids.extend(_pids(engine, strided))
             if sequence:
-                transfers.append(_weights(engine, tp, kind == "verify", inventory))
+                transfers.append(_weights(engine, tp, kind == "verify", inventory, strided))
             elif engine.get("transfer") != []:
                 raise ValueError("Baseline must not change weights")
-            rows, service = _pd(engine, tp, slot, baseline, kind in ("baseline", "verify"))
+            rows, service = _pd(engine, tp, slot, baseline, kind in ("baseline", "verify"), strided)
             services.append(service)
             peers.append([row["nbytes"] for row in rows])
             if wall + _TOLERANCE_S < service + (transfers[-1] if transfers else 0):
@@ -157,7 +177,7 @@ def summarize(records, rounds, baseline):
     for tp, values in samples.items():
         wall, transfer, pd, nbytes, written = zip(*values, strict=True)
         counts = inventory[tp]
-        directions[f"tp{8 // tp}_to_tp{tp}"] = dict(
+        direction = dict(
             samples=len(values),
             wall_s=_stats(wall),
             transfer_s=_stats(transfer),
@@ -168,4 +188,16 @@ def summarize(records, rounds, baseline):
             weight_bytes_all_ranks=_stats(written),
             gather_calls_per_rank=counts["gather_calls"],
         )
-    return dict(success=True, rounds=rounds, directions=directions)
+        if strided:
+            direction.update(gather_bytes_per_rank=counts["gather_bytes"], wire_bytes_per_rank=counts["wire_bytes"])
+        directions[f"tp{8 // tp}_to_tp{tp}"] = direction
+    result = dict(success=True, rounds=rounds, directions=directions)
+    if strided:
+        timings = [d["transfer_s"] for d in directions.values()]
+        result.update(
+            strided=True,
+            transfer_target_s=_TRANSFER_TARGET_S,
+            both_means_below_target=all(t["mean"] < _TRANSFER_TARGET_S for t in timings),
+            all_samples_below_target=all(t["max"] < _TRANSFER_TARGET_S for t in timings),
+        )
+    return result

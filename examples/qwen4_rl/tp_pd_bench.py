@@ -43,6 +43,7 @@ def _worker(pipe, side, args, root, ids):
         SGLANG_QWEN4_PD_ROOT=str(root),
         SGLANG_QWEN4_PD_SIDE=side,
         SGLANG_QWEN4_PD_VERSION="0",
+        SGLANG_QWEN4_PD_STRIDED="1" if args.strided else "0",
         SGLANG_NPU_QSA_BATCH_INVARIANT="1",
     )
     for k in ("SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE", "SGLANG_QWEN4_HANDOFF_DIR", "SGLANG_QWEN4_HANDOFF_SLOT"):
@@ -76,7 +77,7 @@ def _worker(pipe, side, args, root, ids):
         pids = tp_inplace._workers(engine)
         baseline = tp_reshard_smoke.greedy(engine, ids)
         prepared = engine.collective_rpc(tp_inplace.RPC, action="prepare")
-        tp_inplace._check_participants(tp_inplace._rows(prepared, "prepare"), pids)
+        tp_inplace._check_participants(tp_inplace._rows(prepared, "prepare"), pids, strided=args.strided)
         pipe.send(dict(pids=pids, baseline=baseline))
         while (step := pipe.recv()) is not None:
             try:
@@ -118,7 +119,7 @@ def _read(pipe, side):
         raise RuntimeError(f"{side} worker disconnected") from exc
 
 
-def measure(pipes, rounds, stream):
+def measure(pipes, rounds, stream, *, strided=False):
     ready = {k: _read(v, k) for k, v in pipes.items()}
     baseline = ready["regular"]["baseline"]
     if baseline != ready["fast"]["baseline"] or len(baseline) != 4:
@@ -139,7 +140,9 @@ def measure(pipes, rounds, stream):
         row = dict(**step, tp=tp, wall_s=wall, engines=engines)
         print(json.dumps(row, allow_nan=False), file=stream, flush=True)
         for side, report in engines.items():
-            tp_inplace._check_participants(tp_inplace._rows(report, "participants"), ready[side]["pids"])
+            tp_inplace._check_participants(
+                tp_inplace._rows(report, "participants"), ready[side]["pids"], strided=strided
+            )
             if report["sequence"] != seq or report["tp"] != tp:
                 raise RuntimeError("Stale PD response")
             for item in tp_inplace._rows(report, "pd"):
@@ -154,7 +157,7 @@ def measure(pipes, rounds, stream):
         slow = max((item["seconds"] for item in weights), default=0)
         calls = max((item["result"]["gather_calls"] for item in weights), default=0)
         print(f"Step {seq} {kind} TP{tp} wall={wall:.5f} weights={slow:.5f} gathers={calls}", flush=True)
-    return tp_pd_report.summarize(records, rounds, baseline)
+    return tp_pd_report.summarize(records, rounds, baseline, strided=strided)
 
 
 def main():
@@ -165,6 +168,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--rpc-host", default=socket.gethostbyname(socket.gethostname()))
+    parser.add_argument(
+        "--strided", action="store_true", help="Use interleaved TP2 replicas and a two-slot exchange pipeline"
+    )
     args = parser.parse_args()
     if args.rounds < 1 or os.getenv("ASCEND_RT_VISIBLE_DEVICES") != pd_service.DEVICES:
         parser.error("Need positive rounds and eight dedicated Ascend devices")
@@ -179,8 +185,10 @@ def main():
         (root / "tent.json").write_text(json.dumps(pd_service.tent_config(args.rpc_host)))
         pipes = {k: stack.enter_context(_session(k, args, root, ids)) for k in SIDES}
         with (args.output / "steps.jsonl").open("x", encoding="utf-8") as stream:
-            summary = measure(pipes, args.rounds, stream)
-    summary.update(scope="exclusive_engine_pd", prompt_tokens=len(ids), output_tokens=4, version="0")
+            summary = measure(pipes, args.rounds, stream, strided=args.strided)
+    summary.update(
+        strided=args.strided, scope="exclusive_engine_pd", prompt_tokens=len(ids), output_tokens=4, version="0"
+    )
     with (args.output / "summary.json").open("x", encoding="utf-8") as out:
         print(json.dumps(summary, indent=2, allow_nan=False), file=out)
     print("Paired TP4/TP2 PD validation passed", flush=True)

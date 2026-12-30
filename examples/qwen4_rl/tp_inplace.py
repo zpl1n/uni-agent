@@ -9,7 +9,8 @@ import time
 from pathlib import Path
 
 if __package__:
-    from . import probe_pd, tp_reshard_smoke as smoke
+    from . import probe_pd
+    from . import tp_reshard_smoke as smoke
 else:
     import probe_pd
     import tp_reshard_smoke as smoke
@@ -44,11 +45,12 @@ def _tokens(tokens):
     return tokens
 
 
-def _check_participants(rows, pids):
+def _check_participants(rows, pids, *, strided=False):
     if len(set(pids)) != 4 or any(type(pid) is not int or pid < 1 for pid in pids):
         raise ValueError("Expected four scheduler processes")
     for rank, row in enumerate(rows):
-        if row != dict(pid=pids[rank], rank=rank, replica=rank // 2, local_rank=rank % 2):
+        replica, local = (rank % 2, rank // 2) if strided else divmod(rank, 2)
+        if row != dict(pid=pids[rank], rank=rank, replica=replica, local_rank=local):
             raise ValueError("Scheduler PID or subgroup membership changed")
 
 

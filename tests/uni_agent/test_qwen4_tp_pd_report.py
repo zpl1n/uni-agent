@@ -132,3 +132,84 @@ def test_incomplete_or_unordered_evidence(records, mutate):
     mutate(records)
     with pytest.raises(ValueError):
         summarize(records, 2, _BASE)
+
+
+@pytest.fixture
+def strided_records(records):
+    for step in records:
+        forward = step["tp"] == 2
+        for engine in step["engines"].values():
+            if forward:
+                # With pairs (0, 2) and (1, 3), ranks 1 and 2 exchange roles.
+                pd = engine["pd"]
+                pd[1], pd[2] = pd[2], pd[1]
+            for rank, member in enumerate(engine["participants"]):
+                member["result"].update(replica=rank % 2, local_rank=rank // 2)
+            for rank, status in enumerate(engine["transfer"]):
+                if step["kind"] == "timed":
+                    status["seconds"] = 0.25
+                    status["result"]["elapsed_s"] = 0.2
+                status["result"].update(
+                    target_rank=rank // 2 if forward else rank,
+                    strided=True,
+                    pipelined=forward and step["kind"] != "verify",
+                    gather_calls=2 if forward else 0,
+                    gather_bytes=900 if forward else 0,
+                    wire_bytes=1024 if forward else 0,
+                )
+    return records
+
+
+def test_strided_local_reverse_and_forward_traffic(strided_records):
+    result = summarize(strided_records, 2, _BASE, strided=True)
+    forward = result["directions"]["tp4_to_tp2"]
+    reverse = result["directions"]["tp2_to_tp4"]
+    assert result["success"] and result["strided"]
+    assert result["both_means_below_target"] and result["all_samples_below_target"]
+    assert result["transfer_target_s"] == 0.5
+    assert forward["gather_bytes_per_rank"] == 900 and forward["wire_bytes_per_rank"] == 1024
+    assert reverse["gather_calls_per_rank"] == reverse["wire_bytes_per_rank"] == 0
+    assert reverse["weight_bytes_all_ranks"]["min"] > 0
+    with pytest.raises(ValueError):
+        summarize(strided_records, 2, _BASE)
+
+
+@pytest.mark.parametrize("sequence", [5, 6])
+@pytest.mark.parametrize(
+    "slowest, mean_pass, all_pass", [(0.499, True, True), (0.5, True, False), (0.75, False, False)]
+)
+def test_transfer_target_is_strict_and_separate_from_success(strided_records, sequence, slowest, mean_pass, all_pass):
+    strided_records[sequence]["engines"]["fast"]["transfer"][3]["seconds"] = slowest
+    result = summarize(strided_records, 2, _BASE, strided=True)
+    assert result["success"]
+    assert result["both_means_below_target"] is mean_pass
+    assert result["all_samples_below_target"] is all_pass
+
+
+@pytest.mark.parametrize(
+    "seq, phase, field, bad",
+    [
+        (0, "participants", "local_rank", 1),
+        (4, "participants", "replica", 0),
+        (5, "pd", "role", "decode"),
+        (5, "transfer", "target_rank", 1),
+        (6, "transfer", "target_rank", 0),
+        (3, "transfer", "pipelined", False),
+        (5, "transfer", "pipelined", False),
+        (1, "transfer", "pipelined", 1),
+        (6, "transfer", "pipelined", True),
+        (6, "transfer", "strided", False),
+        (5, "transfer", "gather_calls", 0),
+        (5, "transfer", "gather_bytes", 0),
+        (5, "transfer", "wire_bytes", 0),
+        (6, "transfer", "bytes_written", 0),
+        (6, "transfer", "gather_calls", 1),
+        (6, "transfer", "gather_bytes", 1),
+        (6, "transfer", "wire_bytes", 1),
+        (6, "transfer", "wire_bytes", False),
+    ],
+)
+def test_strided_rejects_inconsistent_evidence(strided_records, seq, phase, field, bad):
+    strided_records[seq]["engines"]["regular"][phase][1]["result"][field] = bad
+    with pytest.raises(ValueError):
+        summarize(strided_records, 2, _BASE, strided=True)

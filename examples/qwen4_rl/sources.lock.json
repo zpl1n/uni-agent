@@ -7,6 +7,6 @@
   "sglang": {
     "url": "https://github.com/zpl1n/sglang.git",
     "ref": "refs/heads/publish/qwen4-ascend-rl-pd",
-    "revision": "f8d4f455ce73f794a7583c1886cb31ea1f8dc19f"
+    "revision": "87216625851c5e97fed3bb1641e30aeaace7f5a7"
   }
 }
