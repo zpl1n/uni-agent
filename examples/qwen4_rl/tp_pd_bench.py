@@ -81,7 +81,16 @@ def _worker(pipe, side, args, root, ids):
         pipe.send(dict(pids=pids, baseline=baseline))
         while (step := pipe.recv()) is not None:
             try:
-                report = engine.collective_rpc(tp_inplace.RPC, action="pd", input_ids=json.dumps(ids), **step)
+                if "requests" in step:
+                    report = engine.collective_rpc(
+                        tp_inplace.RPC,
+                        action="pd_online",
+                        sequence=step["sequence"],
+                        target_tp=step["target_tp"],
+                        requests=json.dumps(step["requests"]),
+                    )
+                else:
+                    report = engine.collective_rpc(tp_inplace.RPC, action="pd", input_ids=json.dumps(ids), **step)
                 if tp_inplace._workers(engine) != pids:
                     raise RuntimeError("Scheduler changed during PD transition")
                 pipe.send(report)

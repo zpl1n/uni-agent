@@ -127,14 +127,13 @@ def _stats(values):
     return dict(mean=fmean(values), median=median(values), min=min(values), max=max(values))
 
 
-def summarize(records, rounds, baseline, *, strided=False):
-    """Validate every transition, excluding warmup and both verification pairs from timing."""
+def _validate_records(records, rounds, baseline, *, strided, expected_pids=None):
+    """Validate the paired probes, with optional timed transitions in between."""
     if type(strided) is not bool:
         raise ValueError("Expected a boolean strided mode")
-    if type(rounds) is not int or rounds < 1 or not isinstance(records, list) or len(records) != 1 + 2 * (rounds + 3):
+    if type(rounds) is not int or rounds < 0 or not isinstance(records, list) or len(records) != 1 + 2 * (rounds + 3):
         raise ValueError("Expected baseline, verification, warmup, timed pairs and final verification")
     _tokens(baseline, 4)
-    expected_pids = None
     inventory = {}
     samples = {2: [], 4: []}
     kinds = ["baseline", "verify", "verify", "warmup", "warmup"] + ["timed"] * (2 * rounds) + ["verify", "verify"]
@@ -170,6 +169,14 @@ def summarize(records, rounds, baseline, *, strided=False):
             samples[tp].append((wall, max(transfers), max(services), sum(peers[0]), sum(written)))
     if inventory[2]["param_count"] != inventory[4]["param_count"]:
         raise ValueError("Parameter counts differ across directions")
+    return samples, inventory
+
+
+def summarize(records, rounds, baseline, *, strided=False):
+    """Validate every transition, excluding warmup and both verification pairs from timing."""
+    if type(rounds) is not int or rounds < 1:
+        raise ValueError("Expected at least one timed round")
+    samples, inventory = _validate_records(records, rounds, baseline, strided=strided)
 
     # Sibling engines can overlap. The slowest ranks of different phases
     # need not coincide, so do not infer wall time by adding stage maxima.
