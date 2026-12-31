@@ -972,6 +972,11 @@ class GatewayAgentFramework(AgentFramework):
                 sampling_params=sampling_params,
             )
 
+    @staticmethod
+    def _runner_tools_kwargs(sample_fields, *, session_index, global_steps):
+        """Build runner-only data without adding control handles to reward or training payloads."""
+        return dict(sample_fields.get("tools_kwargs") or {})
+
     async def _run_agent_episode(
         self,
         *,
@@ -998,8 +1003,9 @@ class GatewayAgentFramework(AgentFramework):
             parent_log = None
 
         raw_prompt = sample_fields["raw_prompt"]
-        tools_kwargs = sample_fields.get("tools_kwargs")
-        tools_kwargs = dict(tools_kwargs or {})
+        tools_kwargs = self._runner_tools_kwargs(
+            sample_fields, session_index=session_index, global_steps=global_steps
+        )
         # Runners without a function never load one and pay no message copy.
         select_fn = self._select_functions.get(runner_name)
         session_trace = start_episode_trace(

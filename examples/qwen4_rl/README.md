@@ -2,6 +2,8 @@
 
 有关现有能力的组合限制、待补接口和实验顺序，请参阅 [PD 调度、长尾推理与 RL 整合方案](integration.md)。
 
+八卡固定 TP2 的在线策略入口、两轮工具任务和四组对照见 [单轮 RL 内根据工具回流切换 P/D](pdt_online.md)。
+
 长尾实验请参阅[可复现负载、完整组异步采样与独立快车道](longtail.md)，包含四卡双 TP2 和八卡 1P2D 加 Fast 的运行与验收方法。
 
 本目录提供 GRPO 配置、版本检查和 SGLang PD 对照工具。首轮范围为单机、文本工具调用、BF16、冻结 Host VP 词表、R3 专家路由回放。默认用 SGLang 生成、FSDP-Turbo 训练，vLLM-Ascend 用于对照。

@@ -144,6 +144,10 @@ def _reuse_summary(rows):
     )
 
 
+def _unchanged_preflight(record):
+    return record["prepare"] and record.get("old_role") == record.get("new_role") in ("decode", "prefill")
+
+
 def summarize(directory: Path, epochs: list[dict], tp: int, *, expect_reuse=False) -> dict:
     """Join scheduler calls to non-overlapping controller windows using perf_counter_ns.
 
@@ -176,11 +180,7 @@ def summarize(directory: Path, epochs: list[dict], tp: int, *, expect_reuse=Fals
         # The training route table checks all four actors, including unchanged
         # roles at the initial weight boundary. Such checks cannot establish
         # coverage of the switching actor, even if their rank numbers match.
-        if (
-            "version" in rows[0]
-            and record["prepare"]
-            and record.get("old_role") == record.get("new_role") in ("decode", "prefill")
-        ):
+        if "version" in rows[0] and _unchanged_preflight(record):
             unchanged.append(record)
             continue
         rank, pid = record["rank"], record["pid"]
@@ -231,39 +231,68 @@ def summarize(directory: Path, epochs: list[dict], tp: int, *, expect_reuse=Fals
     return report
 
 
-def summarize_training(directory: Path, log: Path, steps: int, *, expect_reuse=False) -> dict:
-    """Join slot 3's two TP2 switches per version, excluding drain and Train handoff.
+def _no_switches(directory, expect_reuse):
+    """A closed batch may have kept 1P3D throughout. Reject stray rank commits."""
+    unchanged = []
+    for path in sorted(directory.glob("*.json")):
+        record = json.loads(path.read_text(encoding="utf-8"))
+        _validate(record, tp=2)
+        if not _unchanged_preflight(record):
+            raise ValueError(f"Unexpected rank operation without a PDT switch: {path.name}")
+        unchanged.append(record)
+    report = dict(tp=2, epochs=[], directions={})
+    if expect_reuse:
+        if unchanged:
+            report["unchanged_prepares"] = unchanged
+        report["reuse"] = _reuse_summary([dict(epoch="unchanged", prepares=unchanged, ranks=[])])
+    return report
 
-    A complete profile can fail the reuse checks. Return its evidence and
-    issues together so the caller can persist both before rejecting the run.
+
+def summarize_training(directory: Path, log: Path, steps: int, *, expect_reuse=False, policy=None) -> dict:
+    """Join slot 3's TP2 switches per version, excluding drain and Train handoff.
+
+    Scripted cycles always have two changes. For online policies each batch
+    closure attests the number of changes, including restoration before Train.
     """
     if type(steps) is not int or steps < 1:
         raise ValueError("Expected a positive number of training steps")
-    roles = ("decode", "prefill", "decode")
-    epochs = {}
+    if policy is not None and policy not in ("fixed1", "fixed2", "backlog", "predict"):
+        raise ValueError("Unexpected PDT policy")
+    epochs, closures = {}, {}
     with log.open(encoding="utf-8", errors="replace") as stream:
         for number, line in enumerate(stream, 1):
             line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line)
-            match = re.search(r"UA_QWEN4_TRACE\s+event=pdt_switch\b(.*)", line)
+            match = re.search(r"UA_QWEN4_TRACE\s+event=(pdt_switch|pdt_closed)\b(.*)", line)
             if not match:
                 continue
-            pairs = re.findall(r"\s+(\w+)=(\S+)", match[1])
+            pairs = re.findall(r"\s+(\w+)=(\S+)", match[2])
             fields = dict(pairs)
             try:
-                version, phase = int(fields["version"]), int(fields["phase"])
-                index = 2 * version + phase
-                if len(fields) != len(pairs) or version not in range(steps) or phase not in (1, 2) or index in epochs:
+                version = int(fields["version"])
+                if len(fields) != len(pairs) or version not in range(steps):
+                    raise ValueError("invalid version or duplicate field")
+                if match[1] == "pdt_closed":
+                    counts = tuple(int(fields[k]) for k in ("requests", "trajectories", "tools"))
+                    if version in closures or fields["arm"] != policy or counts != (64, 32, 32):
+                        raise ValueError("invalid or duplicate PDT batch closure")
+                    changes = int(fields["switches"])
+                    if changes < 0 or changes % 2 or {"fixed1": 0, "fixed2": 2}.get(policy, changes) != changes:
+                        raise ValueError("invalid role changes before Train")
+                    closures[version] = changes, int(fields["epoch"])
+                    continue
+                phase = int(fields["phase"])
+                if phase < 1 or (version, phase) in epochs:
                     raise ValueError("unexpected or duplicate switch")
                 old, new = fields["old"], fields["new"]
-                if fields["slot"] != "3" or (old, new) != roles[phase - 1 : phase + 1]:
+                roles = ("decode", "prefill") if phase % 2 else ("prefill", "decode")
+                if fields["slot"] != "3" or (old, new) != roles:
                     raise ValueError("wrong slot or role transition")
                 start = int(fields["start_ns"])
                 end = start + int(fields["switch_ns"])
                 drain = int(fields["drain_ns"])
                 if drain < 0:
                     raise ValueError("negative drain time")
-                epochs[index] = dict(
-                    epoch=index,
+                epochs[version, phase] = dict(
                     version=version,
                     phase=phase,
                     old_role=old,
@@ -275,9 +304,23 @@ def summarize_training(directory: Path, log: Path, steps: int, *, expect_reuse=F
                     end_ns=end,
                 )
             except (KeyError, ValueError) as exc:
-                raise ValueError(f"Invalid pdt_switch at line {number}: {exc}") from exc
+                raise ValueError(f"Invalid {match[1]} at line {number}: {exc}") from exc
 
-    # Ray logs may arrive out of order. Each policy version must complete both switches.
-    if len(epochs) != 2 * steps:
-        raise ValueError(f"Expected {2 * steps} pdt_switch events, found {len(epochs)}")
-    return summarize(directory, [epochs[i] for i in sorted(epochs)], tp=2, expect_reuse=expect_reuse)
+    # Ray logs may arrive out of order. Reconstruct the global epoch from
+    # contiguous per-version phases and cross-check the independent receipts.
+    ordered = []
+    for version in range(steps):
+        if policy is not None and version not in closures:
+            raise ValueError(f"Missing pdt_closed at version {version}")
+        changes, epoch = closures.get(version, (2, 2 * (version + 1)))
+        if epoch != len(ordered) + changes or epoch > len(epochs):
+            raise ValueError(f"Inconsistent pdt_switch count at version {version}")
+        for phase in range(1, changes + 1):
+            if (version, phase) not in epochs:
+                raise ValueError(f"Missing pdt_switch at version {version} phase {phase}")
+            ordered.append(dict(epoch=len(ordered) + 1, **epochs[version, phase]))
+    if len(ordered) != len(epochs):
+        raise ValueError("Unexpected extra pdt_switch events")
+    if not ordered:
+        return _no_switches(directory, expect_reuse)
+    return summarize(directory, ordered, tp=2, expect_reuse=expect_reuse)

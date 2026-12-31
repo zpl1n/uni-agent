@@ -52,6 +52,9 @@ def devices():
 def docker_command(args, result):
     live = not args.stage.startswith("check-")
     decode_graph = getattr(args, "decode_graph", False)
+    policy = getattr(args, "pdt_policy", None)
+    if policy and (args.stage != "pd-train-cycle" or policy not in {"fixed1", "fixed2", "backlog", "predict"}):
+        raise ValueError("--pdt-policy requires a supported policy and pd-train-cycle")
     compare = getattr(args, "compare_decode", False)
     if compare and args.stage != "pd-train-cycle":
         raise ValueError("--compare-decode requires pd-train-cycle")
@@ -101,6 +104,8 @@ def docker_command(args, result):
         "-v",
         "/etc/ascend_install.info:/etc/ascend_install.info:ro",
     ]
+    if policy:
+        cmd.extend(["-e", f"UA_QWEN4_PDT_POLICY={policy}"])
     if compare:
         cmd.extend(["-e", "UA_QWEN4_COMPARE_DECODE=1", "-e", "SGLANG_NPU_QSA_BATCH_INVARIANT=1"])
     if decode_graph:
@@ -167,6 +172,8 @@ def main():
         "--compare-decode", action="store_true", help="Match seed, Prefill limit and QSA mode across Eager/Graph runs"
     )
     parser.add_argument("--decode-graph", action="store_true", help="Capture Decode graphs on all TP2 cycle slots")
+    parser.add_argument("--pdt-policy", choices=("fixed1", "fixed2", "backlog", "predict"),
+                        help="Enable the two-turn tool workload and select an eight-card TP2 placement policy")
     parser.add_argument("--diagnose-tp", action="store_true", help="Check BF16 TP sums at each rollout handoff")
     parser.add_argument(
         "--rollout-hccl-default", action="store_true", help="Use the runtime HCCL expansion default only in PD servers"
@@ -234,7 +241,7 @@ def watch_stage(args):
             time.sleep(10)
 
 
-def training_profile(result, steps, *, expect_reuse=False):
+def training_profile(result, steps, *, expect_reuse=False, policy=None):
     if __package__:
         from ..pd_profile import summarize_training
     else:
@@ -246,7 +253,9 @@ def training_profile(result, steps, *, expect_reuse=False):
         finally:
             sys.path.pop(0)
 
-    report = summarize_training(result / "switch-profiles", result / "console.log", steps, expect_reuse=expect_reuse)
+    report = summarize_training(
+        result / "switch-profiles", result / "console.log", steps, expect_reuse=expect_reuse, policy=policy
+    )
     (result / "switch-profile.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
 
@@ -284,7 +293,9 @@ def run_once(args, deadline=None):
     (result / "job-exit-code").write_text(str(job.returncode) + "\n")
     issues = []
     if live and args.stage in TRAIN_STAGES:
-        summary = verify(result / "console.log", args.stage, args.steps, reshard=getattr(args, "reshard", False))
+        policy = getattr(args, "pdt_policy", None)
+        summary = verify(result / "console.log", args.stage, args.steps, reshard=getattr(args, "reshard", False),
+                         **({"policy": policy} if policy else {}))
         issues = summary["issues"]
         if "pdt" in summary:
             summary["container_wall_s"] = elapsed
@@ -292,7 +303,7 @@ def run_once(args, deadline=None):
         if getattr(args, "profile_switch", False):
             try:
                 reuse = getattr(args, "reuse_mooncake", False)
-                report = training_profile(result, args.steps, expect_reuse=reuse)
+                report = training_profile(result, args.steps, expect_reuse=reuse, **({"policy": policy} if policy else {}))
                 summary["switch_profile"] = report["directions"]
                 if reuse:
                     summary["mooncake_reuse"] = report["reuse"]

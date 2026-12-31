@@ -70,6 +70,71 @@ def report(tmp_path: Path, lines, mode="cycle", steps=1):
     return verify(path, "pd-train-" + mode, steps)
 
 
+def policy_events(arm, *, step=1):
+    for line in events("cycle", step):
+        if "event=pd_pair " not in line and "event=pdt_switch " not in line:
+            yield line
+    v = step - 1
+    moved = arm in ("fixed2", "predict")
+    for i in range(64 + int(moved)):
+        current = 2 if i and moved else 1
+        target = 1 if i == 64 or not moved else 2
+        forecast = arm == "predict" and i == 0
+        reason = "train_restore" if i == 64 else "forecast" if forecast else arm
+        yield (
+            f"UA_QWEN4_TRACE event=pdt_decision version={v} phase={current - 1} decision_id={i + 1} "
+            f"arm={arm} current={current} target={target} backlog_target={1 if forecast else target} "
+            f"forecast_returns={float(forecast)} net_s=0.01 reason={reason}"
+        )
+        if current != target:
+            old, new = ("decode", "prefill") if current == 1 else ("prefill", "decode")
+            yield (
+                f"UA_QWEN4_TRACE event=pdt_switch version={v} phase={current} slot=3 old={old} new={new} "
+                "drain_ns=0 switch_ns=40000000"
+            )
+        if i < 64:
+            p, d = (3 if i % 4 >= 2 else 0, 1 + i % 2) if moved else (0, 1 + i % 3)
+            yield f"UA_QWEN4_TRACE event=pd_pair step={v} prefill_slot={p} decode_slot={d} phase={target - 1}"
+    count = 2 * int(moved)
+    yield (
+        f"UA_QWEN4_TRACE event=pdt_closed version={v} arm={arm} requests=64 trajectories=32 tools=32 "
+        f"switches={count} epoch={step * count}"
+    )
+
+
+@pytest.mark.parametrize("arm", ["fixed1", "fixed2", "backlog", "predict"])
+def test_tool_policy_routes_and_training_audit(tmp_path, arm):
+    log = tmp_path / "console.log"
+    lines = list(policy_events(arm)) + list(policy_events(arm, step=2))
+    log.write_text("\n".join(reversed(lines)), encoding="utf8")
+    result = verify(log, "pd-train-cycle", 2, policy=arm)
+    assert not result["issues"]
+    assert result["pdt"]["policy"] == arm
+    for row in result["pdt"]["rounds"]:
+        assert row["forecast_switches"] == int(arm == "predict")
+        assert row["membership"]["stages"]["trained"]["unique"] == 32
+        assert row["closed"]["requests"] == 64
+        assert len(row["transitions"]) == (2 if arm in ("fixed2", "predict") else 0)
+
+
+@pytest.mark.parametrize("old,new", [
+    ("tools=32", "tools=31"),
+    ("requests=64", "requests=63"),
+    ("epoch=2", "epoch=1"),
+    ("decision_id=13 ", "decision_id=12 "),
+    ("decode_slot=1 ", "decode_slot=3 "),
+    ("arm=predict", "arm=backlog"),
+    ("current=2 target=2", "current=1 target=2"),
+    ("event=pdt_closed", "event=missing"),
+])
+def test_tool_policy_never_accepts_incomplete_control_evidence(tmp_path, old, new):
+    log = tmp_path / "console.log"
+    data = "\n".join(policy_events("predict"))
+    assert old in data
+    log.write_text(data.replace(old, new, 1), encoding="utf8")
+    assert verify(log, "pd-train-cycle", 1, policy="predict")["issues"]
+
+
 def test_trained_round_trip_requires_final_version_and_both_actors(tmp_path):
     import json
 

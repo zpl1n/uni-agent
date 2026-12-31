@@ -161,6 +161,10 @@ class AgentFrameworkRolloutAdapter:
         # the handle through which teardown can be driven once a call site exists.
         self.gateway_manager = None
 
+    @staticmethod
+    def _build_gateway_manager(*, config, llm_client):
+        return build_gateway_manager(config=config, llm_client=llm_client)
+
     @classmethod
     def create(
         cls,
@@ -177,7 +181,7 @@ class AgentFrameworkRolloutAdapter:
                 "disable teacher policy/distillation or use an AgentLoopManager that supports it."
             )
 
-        gateway_manager = build_gateway_manager(config=config, llm_client=llm_client)
+        gateway_manager = cls._build_gateway_manager(config=config, llm_client=llm_client)
         framework_worker = AgentFrameworkWorker.remote(
             config=config,
             gateway_manager=gateway_manager,

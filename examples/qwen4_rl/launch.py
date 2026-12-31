@@ -94,6 +94,12 @@ def windowed_sampler_options(window_groups, steps):
 
 
 def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None, window_groups=None, steps=None):
+    policy = os.getenv("UA_QWEN4_PDT_POLICY")
+    if policy and (
+        policy not in ("fixed1", "fixed2", "backlog", "predict")
+        or not (backend == "sglang" and pd and smoke and pd_switch == "cycle")
+    ):
+        raise ValueError("PDT policy requires fixed1/fixed2/backlog/predict on the SGLang PD cycle smoke recipe")
     decode_graph = os.getenv("UA_QWEN4_PD_DECODE_GRAPH") == "1"
     if decode_graph and not (backend == "sglang" and pd and smoke and pd_switch == "cycle"):
         raise ValueError("UA_QWEN4_PD_DECODE_GRAPH requires the SGLang PD cycle smoke recipe")
@@ -103,6 +109,9 @@ def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None, window_gr
     runner = f"{framework}.agent_runners.task"
     adapter = "examples.qwen4_rl.pdt.PDTAdapter" if pdt else "uni_agent.framework.entry.AgentFrameworkRolloutAdapter"
     runner_module = "examples.qwen4_rl.smoke" if smoke else "uni_agent.framework.task_runner"
+    if policy:
+        runner_module = "examples.qwen4_rl.pdt_tool_task"
+    sampling_keys = "temperature,top_p,top_k" + (",max_tokens,pdt_request" if policy else "")
     if window_groups is not None and (not smoke or pd or pd_switch or backend != "sglang"):
         raise ValueError("--window-groups requires the non-PD SGLang --smoke-dir recipe")
     mode = ["trainer.v1.trainer_mode=sync"]
@@ -120,7 +129,7 @@ def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None, window_gr
         f"++{rollout}.multi_turn.format=qwen4",
         f"++{rollout}.agent.agent_loop_manager_class={adapter}",
         f"{framework}.gateway_count=1",
-        f"{framework}.allowed_request_sampling_param_keys=[temperature,top_p,top_k]",
+        f"{framework}.allowed_request_sampling_param_keys=[{sampling_keys}]",
         f"{runner}.runner_fqn={runner_module}.run_task",
         f"{runner}.dispatch_mode=ray_task",
         f"{runner}.max_concurrent_sessions=8",
@@ -167,6 +176,11 @@ def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None, window_gr
                 "actor_rollout_ref.actor.ppo_epochs=1",
             ]
         if pd_switch == "cycle":
+            if policy:
+                args += [
+                    f"++{rollout}.custom.qwen4_pdt_policy={policy}",
+                    f"{framework}.trajectory_postprocessor_fqn={runner_module}.verify_trajectory",
+                ]
             if os.getenv("UA_QWEN4_COMPARE_DECODE") == "1":
                 args += [
                     f"++{rollout}.engine_kwargs.sglang.random_seed=42",
@@ -305,7 +319,7 @@ def main():
         env.update(
             UA_QWEN4_TRACE="1",
             MAX_PROMPT_LENGTH="256",
-            MAX_RESPONSE_LENGTH="64",
+            MAX_RESPONSE_LENGTH="768" if os.getenv("UA_QWEN4_PDT_POLICY") else "64",
             ROLLOUT_N="2",
             TRAIN_BATCH_SIZE="16",
             PPO_MINI_BATCH_SIZE="16",

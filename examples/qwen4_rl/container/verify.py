@@ -62,7 +62,9 @@ def _verify_reshard(path, step, exports, issues):
         return {"success": False}
 
 
-def verify(log, stage, expected_steps=2, *, weight_ipc="device", reshard=False):
+def verify(log, stage, expected_steps=2, *, weight_ipc="device", reshard=False, policy=None):
+    if policy is not None and stage != "pd-train-cycle":
+        raise ValueError("PDT policy requires pd-train-cycle")
     """Require evidence of rollout routing and weight publication. Never infer success from exit status alone."""
     if expected_steps < 1:
         raise ValueError("expected_steps must be positive")
@@ -76,7 +78,7 @@ def verify(log, stage, expected_steps=2, *, weight_ipc="device", reshard=False):
     batches = []
     issues = []
     exports = {}
-    pdt = RoundReport(stage, expected_steps, issues) if stage in PDT_STAGES else None
+    pdt = RoundReport(stage, expected_steps, issues, policy=policy) if stage in PDT_STAGES else None
     with log.open(encoding="utf-8", errors="replace") as source:
         for raw in source:
             line = ANSI.sub("", raw)

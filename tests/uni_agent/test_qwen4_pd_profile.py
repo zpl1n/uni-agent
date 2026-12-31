@@ -183,6 +183,83 @@ def test_training_cycle_reorders_ray_logs_and_excludes_drain(tmp_path):
     )
 
 
+def _closed(version, changes, epoch, arm="predict"):
+    return (
+        f"UA_QWEN4_TRACE event=pdt_closed version={version} arm={arm} requests=64 "
+        f"trajectories=32 tools=32 switches={changes} epoch={epoch}"
+    )
+
+
+def test_online_policy_zero_switches_requires_a_receipt_and_no_commits(tmp_path):
+    log = tmp_path / "train.log"
+    log.write_text(_closed(0, 0, 0, "fixed1"))
+    directory = tmp_path / "ranks"
+    report = summarize_training(directory, log, 1, policy="fixed1", expect_reuse=True)
+    assert report["epochs"] == [] and report["directions"] == {}
+    assert report["reuse"]["issues"] == [] and report["reuse"]["rank_commits"] == 0
+    directory.mkdir()
+    _switch(directory)
+    with pytest.raises(ValueError, match="Unexpected rank"):
+        summarize_training(directory, log, 1, policy="fixed1", expect_reuse=True)
+
+
+def test_zero_switches_still_checks_unchanged_rank_preflight(tmp_path):
+    log = tmp_path / "train.log"
+    log.write_text(_closed(0, 0, 0))
+    directory = tmp_path / "ranks"
+    directory.mkdir()
+    _switch(tmp_path)
+    record = json.loads((tmp_path / "1-ready0.json").read_text())
+    record.update(new_role=record["old_role"], counters={"register_bytes": 4096})
+    (directory / "unchanged.json").write_text(json.dumps(record))
+    report = summarize_training(directory, log, 1, policy="predict", expect_reuse=True)
+    assert "preflight changed registrations" in report["reuse"]["issues"][0]
+
+
+def test_online_policy_multiple_roundtrips_and_unchanged_versions(tmp_path):
+    log = tmp_path / "train.log"
+    lines = [_closed(2, 2, 6), _closed(0, 4, 4), _closed(1, 0, 4)]
+    for i in (5, 4, 6, 3, 2, 1):
+        line = _cycle_trace(tmp_path, i, reuse=True)
+        if i in (3, 4):
+            line = line.replace(f"version=1 phase={i - 2}", f"version=0 phase={i}")
+        lines.append(line)
+    log.write_text("\n".join(lines))
+    report = summarize_training(tmp_path, log, 3, policy="predict", expect_reuse=True)
+    assert [row["epoch"] for row in report["epochs"]] == [1, 2, 3, 4, 5, 6]
+    assert [row["version"] for row in report["epochs"]] == [0, 0, 0, 0, 2, 2]
+    assert report["directions"]["decode->prefill"]["samples"] == 3
+    assert report["reuse"]["hits"] == 12 and not report["reuse"]["issues"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["epoch=4", "switches=3", "switches=0", "requests=32", "trajectories=31", "tools=0", "arm=fixed2", "version=1"],
+)
+def test_online_policy_rejects_inconsistent_closure(tmp_path, change):
+    log = tmp_path / "train.log"
+    closure = _closed(0, 2, 2)
+    key = change.split("=")[0] + "="
+    closure = " ".join(change if word.startswith(key) else word for word in closure.split())
+    log.write_text("\n".join([_cycle_trace(tmp_path, 1), _cycle_trace(tmp_path, 2), closure]))
+    with pytest.raises(ValueError):
+        summarize_training(tmp_path, log, 1, policy="predict")
+
+
+def test_online_policy_requires_unique_receipt_per_version(tmp_path):
+    log = tmp_path / "train.log"
+    switches = [_cycle_trace(tmp_path, 1), _cycle_trace(tmp_path, 2)]
+    closure = _closed(0, 2, 2, "fixed2")
+    for receipts in [[], [closure, closure]]:
+        log.write_text("\n".join(switches + receipts))
+        with pytest.raises(ValueError, match="pdt_closed"):
+            summarize_training(tmp_path, log, 1, policy="fixed2")
+    log.write_text("\n".join(switches + [closure]))
+    assert len(summarize_training(tmp_path, log, 1, policy="fixed2")["epochs"]) == 2
+    with pytest.raises(ValueError, match="pdt_closed"):
+        summarize_training(tmp_path, log, 1)
+
+
 @pytest.mark.parametrize(
     ("original", "replacement"),
     [
