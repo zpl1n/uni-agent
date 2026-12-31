@@ -26,6 +26,12 @@ SIDES = ("regular", "fast")
 def _worker(pipe, side, args, root, ids):
     i = SIDES.index(side)
     env, argv = tp_reshard_smoke.reference_args(args, root, 4, 4 * i)
+    graph = getattr(args, "graph", False)
+    if graph:
+        # Direct RPC serves exactly one request per Decode replica. Do not
+        # capture larger graphs or change the scheduler between timing arms.
+        argv.remove("--disable-decode-cuda-graph")
+        argv.extend(["--cuda-graph-max-bs-decode", "1", "--prefill-max-requests", "1"])
     options = argparse.Namespace(
         model=args.model_path,
         sglang_root=args.sglang_root,
@@ -41,6 +47,7 @@ def _worker(pipe, side, args, root, ids):
     env.update(
         SGLANG_QWEN4_INPLACE_TP="1",
         SGLANG_QWEN4_PD_ROOT=str(root),
+        SGLANG_QWEN4_PD_GRAPH="1" if graph else "0",
         SGLANG_QWEN4_PD_SIDE=side,
         SGLANG_QWEN4_PD_VERSION="0",
         SGLANG_QWEN4_PD_STRIDED="1" if args.strided else "0",
