@@ -52,6 +52,9 @@ def devices():
 def docker_command(args, result):
     live = not args.stage.startswith("check-")
     decode_graph = getattr(args, "decode_graph", False)
+    compare = getattr(args, "compare_decode", False)
+    if compare and args.stage != "pd-train-cycle":
+        raise ValueError("--compare-decode requires pd-train-cycle")
     if decode_graph and args.stage != "pd-train-cycle":
         raise ValueError("--decode-graph requires pd-train-cycle")
     reshard = getattr(args, "reshard", False)
@@ -98,6 +101,8 @@ def docker_command(args, result):
         "-v",
         "/etc/ascend_install.info:/etc/ascend_install.info:ro",
     ]
+    if compare:
+        cmd.extend(["-e", "UA_QWEN4_COMPARE_DECODE=1", "-e", "SGLANG_NPU_QSA_BATCH_INVARIANT=1"])
     if decode_graph:
         cmd.extend(["-e", "UA_QWEN4_PD_DECODE_GRAPH=1"])
     if rollout_hccl_default:
@@ -158,6 +163,9 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, default=WORKSPACE)
     parser.add_argument("--steps", type=int, default=2, help="synchronous GRPO updates for training stages")
+    parser.add_argument(
+        "--compare-decode", action="store_true", help="Match seed, Prefill limit and QSA mode across Eager/Graph runs"
+    )
     parser.add_argument("--decode-graph", action="store_true", help="Capture Decode graphs on all TP2 cycle slots")
     parser.add_argument("--diagnose-tp", action="store_true", help="Check BF16 TP sums at each rollout handoff")
     parser.add_argument(
@@ -176,6 +184,8 @@ def main():
     )
     parser.add_argument("--image", required=True, help="trusted image with a Bash entrypoint and backend dependencies")
     args = parser.parse_args()
+    if args.compare_decode and args.stage != "pd-train-cycle":
+        parser.error("--compare-decode requires pd-train-cycle")
     if args.decode_graph and args.stage != "pd-train-cycle":
         parser.error("--decode-graph requires pd-train-cycle")
     if (args.diagnose_tp or args.sync_ipc or args.rollout_hccl_default) and args.stage != "pd-train-cycle":

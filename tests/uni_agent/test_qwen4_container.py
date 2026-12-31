@@ -17,6 +17,11 @@ pytestmark = [pytest.mark.cpu, pytest.mark.level0]
 def test_decode_graph_only_on_tp2_cycle(monkeypatch, tmp_path):
     monkeypatch.setattr(a5, "devices", lambda: [])
     args = SimpleNamespace(stage="pd-train-cycle", workspace="/wk", model="/weights", steps=2)
+    assert "UA_QWEN4_COMPARE_DECODE=1" not in a5.docker_command(args, tmp_path)
+    args.compare_decode = True
+    cmd = a5.docker_command(args, tmp_path)
+    assert "SGLANG_NPU_QSA_BATCH_INVARIANT=1" in cmd and "UA_QWEN4_COMPARE_DECODE=1" in cmd
+    args.compare_decode = False
     flag = "UA_QWEN4_PD_DECODE_GRAPH=1"
     assert flag not in a5.docker_command(args, tmp_path)
     args.decode_graph = True

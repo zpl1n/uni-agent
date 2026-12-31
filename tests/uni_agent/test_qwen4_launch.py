@@ -15,6 +15,17 @@ from examples.qwen4_rl import launch
 pytestmark = [pytest.mark.cpu, pytest.mark.level0]
 
 
+@pytest.mark.parametrize("graph", ["0", "1"])
+def test_decode_comparison_has_matching_controls(monkeypatch, graph):
+    monkeypatch.setenv("UA_QWEN4_PD_DECODE_GRAPH", graph)
+    monkeypatch.setenv("UA_QWEN4_COMPARE_DECODE", "1")
+    args = launch.overrides("sglang", "test", pd=True, smoke=True, pd_switch="cycle")
+    assert "++actor_rollout_ref.rollout.engine_kwargs.sglang.random_seed=42" in args
+    assert "++actor_rollout_ref.rollout.engine_kwargs.sglang.prefill_max_requests=1" in args
+    assert any("env_vars.SGLANG_NPU_QSA_BATCH_INVARIANT=" in arg for arg in args)
+    assert f"actor_rollout_ref.rollout.enforce_eager={graph == '0'}" in args
+
+
 def test_cycle_decode_graph_opt_in(monkeypatch):
     key = "UA_QWEN4_PD_DECODE_GRAPH"
     monkeypatch.delenv(key, raising=False)

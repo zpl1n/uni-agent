@@ -80,6 +80,19 @@ python examples/qwen4_rl/container/a5.py pd-train-cycle --steps 2 \
 
 常规验收覆盖角色、轨迹、训练和权重版本。若要证明复用了原图，还需在 SGLang 的捕图与实际回放处分别计数。对每个进程、TP rank 和图形状，核对切回 Decode 和权重刷新后仍回放同一张图、没有新增捕图。第二步结束后的最后一次权重发布没有后续采样，不能据此判断该版本的回放。比较新权重下的 Graph 和 Eager 时，应同时核对 token、逐 token logprob 和 R3 专家路由。
 
+### 固定 TP2 的 Decode Graph 与 Eager 对照
+
+将 `MODEL_DIR` 设为模型目录，在相同设备、数据和权重上分别运行以下两条命令。每次启动前确认八张卡都空闲。
+
+```bash
+python examples/qwen4_rl/container/a5.py pd-train-cycle --model "$MODEL_DIR" --steps 2 --profile-switch --reuse-mooncake --rollout-hccl-default --compare-decode --decode-graph --run
+python examples/qwen4_rl/container/a5.py pd-train-cycle --model "$MODEL_DIR" --steps 2 --profile-switch --reuse-mooncake --rollout-hccl-default --compare-decode --run
+```
+
+`--compare-decode` 将两组的 SGLang 随机种子固定为 42，Prefill 每批最多 1 个请求，QSA 使用批量不变模式。异步请求到达顺序仍可能导致输出长度差异。两组均应报告实际输出 token 数和每秒完成轨迹数。以两步成功训练的 64 条轨迹除以两步 `timing_s/step` 之和作为训练吞吐。按 `event=rollout_batch` 的 `elapsed_ns` 累计采样和队列写入时间，单独计算采样吞吐。容器墙钟另含初始化、编译、捕图和退出。
+
+同步训练在最后一次刷权成功后，通过原有四个实例并行派发正常退出请求。检查 `event=pd_shutdown` 的四条回执，要求每条的 `exitcodes=0,0`。健康、已排空的 NPU TP2 服务会在关闭 NPU 运行时前注销最后一组 Mooncake 内存并释放独占的传输引擎。此操作只发生在最终退出时。在线切换仍复用传输引擎，其他组件共用引擎时跳过提前释放。
+
 ### 代码分工和调用路径
 
 - 独立推理从 [pd_service.py](pd_service.py) 的 `switch_roles()` 发起预检和提交。每个实例使用独立的临时管理密钥，管理请求走本机 `/pd_role_switch`。切换结束后，`verify_topology()` 对每一对 P、D 单独发请求。

@@ -167,6 +167,13 @@ def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None, window_gr
                 "actor_rollout_ref.actor.ppo_epochs=1",
             ]
         if pd_switch == "cycle":
+            if os.getenv("UA_QWEN4_COMPARE_DECODE") == "1":
+                args += [
+                    f"++{rollout}.engine_kwargs.sglang.random_seed=42",
+                    f"++{rollout}.engine_kwargs.sglang.prefill_max_requests=1",
+                    "++ray_kwargs.ray_init.runtime_env.env_vars.SGLANG_NPU_QSA_BATCH_INVARIANT="
+                    "${oc.env:SGLANG_NPU_QSA_BATCH_INVARIANT}",
+                ]
             if decode_graph:
                 args.append(f"++{rollout}.custom.qwen4_pd_decode_graph=True")
             if os.getenv("UA_QWEN4_PDT_REUSE_MOONCAKE") == "1":

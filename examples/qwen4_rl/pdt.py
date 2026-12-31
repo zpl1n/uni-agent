@@ -1,5 +1,6 @@
 """Strict, single-turn rollout adapter for the synchronous PDT experiment only."""
 
+import time
 from collections import Counter
 
 from uni_agent._verl_compat import tensordict_utils as tu
@@ -26,9 +27,11 @@ class PDTFramework(GatewayAgentFramework):
         trace_keys("planned", global_steps, keys)
         self._written = []
         try:
+            started = time.perf_counter_ns()
             stats = await super()._run_batch_rollouts(
                 prompts, global_steps=global_steps, partition_id=partition_id, num_sessions=num_sessions
             )
+            elapsed_ns = time.perf_counter_ns() - started
             trace_keys("written", global_steps, self._written)
             if (
                 Counter(self._written) != Counter(keys)
@@ -37,6 +40,11 @@ class PDTFramework(GatewayAgentFramework):
                 or stats["num_unfinished_episodes"]
             ):
                 raise RuntimeError(f"Incomplete or repeated PDT trajectories at step {global_steps}")
+            print(
+                f"UA_QWEN4_TRACE event=rollout_batch step={global_steps} rows={len(self._written)} "
+                f"elapsed_ns={elapsed_ns}",
+                flush=True,
+            )
             return stats
         finally:
             self._written = None
