@@ -54,7 +54,7 @@ def prompts(ids, peer, runs, summary):
     return cases
 
 
-def native(args, name, cases):
+def configure(args, name):
     base, tp = LAYOUT[name]
     env, argv = tp_reshard_smoke.reference_args(args, args.output, tp, base)
     os.environ.update(env, SGLANG_NPU_QSA_BATCH_INVARIANT="1")
@@ -74,6 +74,11 @@ def native(args, name, cases):
             str(31000 + 100 * base),
         ]
     )
+    return argv
+
+
+def native(args, name, cases):
+    argv = configure(args, name)
     from sglang.srt.entrypoints.engine import Engine
     from sglang.srt.plugins import load_plugins
     from sglang.srt.server_args import prepare_server_args
