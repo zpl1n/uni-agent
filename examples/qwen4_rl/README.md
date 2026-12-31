@@ -64,6 +64,22 @@ python3 examples/qwen4_rl/launch.py --dry-run --pd --smoke-dir "$SMOKE_DIR" --pd
 - [验收报告](container/pdt_report.py) 在 `verification.json` 的 `pdt.rounds` 中逐步列出各阶段的实际 P/D 配对、身份核对结果、等待在途请求的耗时、角色切换耗时以及各实例释放和恢复耗时。切换计时包含预检和提交，固定组仅预检。整体交接 `to_train_s` 覆盖全部实例休眠，`to_rollout_s` 覆盖唤醒、权重刷新和 KV 缓存恢复。各实例并行工作，不能把它们的耗时相加。
 - `all_steps` 按训练总步时计算每秒轨迹数、总 token 和回复 token 吞吐。步时覆盖采样到新权重发布及推理恢复，已包含切换和交接。多步时另列 `after_first_step` 排除首步预热。包含容器启动和退出的墙钟时间单列为 `container_wall_s`。仅在两份报告均无异常且步数相同的情况下做对照。
 
+#### 在 TP2 同轮切换中启用 Decode Graph
+
+默认使用 Eager。实验需要配套的 verl `configure_pd_decode_graph` 和 SGLang 的 `SGLANG_NPU_QSA_BATCH_INVARIANT` 支持。在独占的八卡环境中运行两步，第二步用于验证第一次训练更新后的推理。
+
+```bash
+python examples/qwen4_rl/container/a5.py pd-train-cycle --steps 2 \
+  --workspace "$WORKSPACE" --model "$MODEL" \
+  --profile-switch --reuse-mooncake --decode-graph --rollout-hccl-default --run
+```
+
+四个 TP2 实例启动时都捕获 Decode 图，包括初始角色为 Prefill 的实例。Prefill 保持 Eager，每次最多处理一条请求。Decode 图的最大批量为 8。移除 `--decode-graph` 可恢复默认配置。该开关只用于固定 TP 的 `pd-train-cycle`。
+
+示例在 P、D 服务启动前移除继承的 `HCCL_OP_EXPANSION_MODE`，保留训练侧设置。该选项不会跳过设备或 TP 显存检查。若需对照强制 AIV 与运行时默认选路，可在相同环境中只移除 `--rollout-hccl-default`，分别记录每个 rank 各批量的捕图结果。遇到 207004 时要核实日志是否包含 `rtsIpcMemImportByKey`，并区分捕图时的 HCCL 通信与刷权时的 IPC。
+
+常规验收覆盖角色、轨迹、训练和权重版本。若要证明复用了原图，还需在 SGLang 的捕图与实际回放处分别计数。对每个进程、TP rank 和图形状，核对切回 Decode 和权重刷新后仍回放同一张图、没有新增捕图。第二步结束后的最后一次权重发布没有后续采样，不能据此判断该版本的回放。比较新权重下的 Graph 和 Eager 时，应同时核对 token、逐 token logprob 和 R3 专家路由。
+
 ### 代码分工和调用路径
 
 - 独立推理从 [pd_service.py](pd_service.py) 的 `switch_roles()` 发起预检和提交。每个实例使用独立的临时管理密钥，管理请求走本机 `/pd_role_switch`。切换结束后，`verify_topology()` 对每一对 P、D 单独发请求。

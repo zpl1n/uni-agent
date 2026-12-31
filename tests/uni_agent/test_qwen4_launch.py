@@ -15,6 +15,20 @@ from examples.qwen4_rl import launch
 pytestmark = [pytest.mark.cpu, pytest.mark.level0]
 
 
+def test_cycle_decode_graph_opt_in(monkeypatch):
+    key = "UA_QWEN4_PD_DECODE_GRAPH"
+    monkeypatch.delenv(key, raising=False)
+    args = launch.overrides("sglang", "test", pd=True, smoke=True, pd_switch="cycle")
+    assert "actor_rollout_ref.rollout.enforce_eager=True" in args
+    assert not any("qwen4_pd_decode_graph" in arg for arg in args)
+    monkeypatch.setenv(key, "1")
+    args = launch.overrides("sglang", "test", pd=True, smoke=True, pd_switch="cycle")
+    assert "actor_rollout_ref.rollout.enforce_eager=False" in args
+    assert "++actor_rollout_ref.rollout.custom.qwen4_pd_decode_graph=True" in args
+    with pytest.raises(ValueError, match="PD cycle"):
+        launch.overrides("sglang", "test", pd=True, smoke=True, pd_switch="swap")
+
+
 def test_preview_does_not_run_training(monkeypatch, capsys):
     call = Mock()
     monkeypatch.setattr(subprocess, "run", call)

@@ -51,6 +51,9 @@ def devices():
 
 def docker_command(args, result):
     live = not args.stage.startswith("check-")
+    decode_graph = getattr(args, "decode_graph", False)
+    if decode_graph and args.stage != "pd-train-cycle":
+        raise ValueError("--decode-graph requires pd-train-cycle")
     reshard = getattr(args, "reshard", False)
     diagnose_tp = getattr(args, "diagnose_tp", False)
     sync_ipc = getattr(args, "sync_ipc", False)
@@ -95,6 +98,8 @@ def docker_command(args, result):
         "-v",
         "/etc/ascend_install.info:/etc/ascend_install.info:ro",
     ]
+    if decode_graph:
+        cmd.extend(["-e", "UA_QWEN4_PD_DECODE_GRAPH=1"])
     if rollout_hccl_default:
         cmd.extend(["-e", "UA_QWEN4_ROLLOUT_HCCL_DEFAULT=1"])
     if reuse:
@@ -153,6 +158,7 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, default=WORKSPACE)
     parser.add_argument("--steps", type=int, default=2, help="synchronous GRPO updates for training stages")
+    parser.add_argument("--decode-graph", action="store_true", help="Capture Decode graphs on all TP2 cycle slots")
     parser.add_argument("--diagnose-tp", action="store_true", help="Check BF16 TP sums at each rollout handoff")
     parser.add_argument(
         "--rollout-hccl-default", action="store_true", help="Use the runtime HCCL expansion default only in PD servers"
@@ -170,6 +176,8 @@ def main():
     )
     parser.add_argument("--image", required=True, help="trusted image with a Bash entrypoint and backend dependencies")
     args = parser.parse_args()
+    if args.decode_graph and args.stage != "pd-train-cycle":
+        parser.error("--decode-graph requires pd-train-cycle")
     if (args.diagnose_tp or args.sync_ipc or args.rollout_hccl_default) and args.stage != "pd-train-cycle":
         parser.error("--diagnose-tp, --sync-ipc and --rollout-hccl-default require pd-train-cycle")
     if args.prewarm_tp and args.stage != "pd-train-cycle":

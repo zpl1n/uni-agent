@@ -14,6 +14,18 @@ from examples.qwen4_rl.container.verify import verify
 pytestmark = [pytest.mark.cpu, pytest.mark.level0]
 
 
+def test_decode_graph_only_on_tp2_cycle(monkeypatch, tmp_path):
+    monkeypatch.setattr(a5, "devices", lambda: [])
+    args = SimpleNamespace(stage="pd-train-cycle", workspace="/wk", model="/weights", steps=2)
+    flag = "UA_QWEN4_PD_DECODE_GRAPH=1"
+    assert flag not in a5.docker_command(args, tmp_path)
+    args.decode_graph = True
+    assert flag in a5.docker_command(args, tmp_path)
+    args.stage = "pd-train-swap"
+    with pytest.raises(ValueError, match="--decode-graph"):
+        a5.docker_command(args, tmp_path)
+
+
 def test_mooncake_reuse_requires_tp2_profile(monkeypatch, tmp_path):
     monkeypatch.setattr(a5, "devices", lambda: ["--device", "/dev/davinci0"])
     args = SimpleNamespace(

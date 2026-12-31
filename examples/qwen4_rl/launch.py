@@ -94,6 +94,9 @@ def windowed_sampler_options(window_groups, steps):
 
 
 def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None, window_groups=None, steps=None):
+    decode_graph = os.getenv("UA_QWEN4_PD_DECODE_GRAPH") == "1"
+    if decode_graph and not (backend == "sglang" and pd and smoke and pd_switch == "cycle"):
+        raise ValueError("UA_QWEN4_PD_DECODE_GRAPH requires the SGLang PD cycle smoke recipe")
     rollout = "actor_rollout_ref.rollout"
     framework = f"++{rollout}.custom.agent_framework"
     pdt = pd_switch in ("cycle", "static")
@@ -164,6 +167,8 @@ def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None, window_gr
                 "actor_rollout_ref.actor.ppo_epochs=1",
             ]
         if pd_switch == "cycle":
+            if decode_graph:
+                args.append(f"++{rollout}.custom.qwen4_pd_decode_graph=True")
             if os.getenv("UA_QWEN4_PDT_REUSE_MOONCAKE") == "1":
                 args.append(f"++{rollout}.custom.qwen4_pdt_reuse_mooncake=True")
             if os.getenv("UA_QWEN4_ROLLOUT_HCCL_DEFAULT") == "1":
@@ -182,7 +187,7 @@ def overrides(backend, task, pd=False, *, smoke=False, pd_switch=None, window_gr
         if pd_switch:
             args += [
                 f"++{rollout}.custom.qwen4_pd_switch_interval=1",
-                f"{rollout}.enforce_eager=True",
+                f"{rollout}.enforce_eager={not decode_graph}",
                 # With radix caching disabled, SGLang sizes recurrent state from
                 # max_num_seqs. Match the eight concurrent smoke runner sessions.
                 f"{rollout}.max_num_seqs=8",
