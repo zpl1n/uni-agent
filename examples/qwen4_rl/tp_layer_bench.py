@@ -119,6 +119,7 @@ def analyze(args, scratch, inputs):
         args.output / "summary.json",
         {
             k: dict(
+                canonical=args.canonical,
                 tp4=v["tp4"]["tokens"],
                 tp2=v["tp2"]["tokens"],
                 routes=[(s["route_changes"], s["routes"]) for s in v["steps"]],
@@ -138,7 +139,13 @@ def main():
         default=["native", "reduce32", "router32", "both32"],
         choices=("native", "reduce32", "router32", "both32"),
     )
+    parser.add_argument(
+        "--canonical", action="store_true", help="Use four fixed BF16 partials and a fixed FP32 sum on both widths"
+    )
     args = parser.parse_args()
+    if args.canonical and args.modes != ["native"]:
+        parser.error("Use --canonical with --modes native to isolate the fixed-partial comparison")
+    os.environ["SGLANG_QWEN4_TP_CANONICAL"] = "1" if args.canonical else "0"
     if os.getenv("ASCEND_RT_VISIBLE_DEVICES") != pd_service.DEVICES:
         parser.error("Expected eight dedicated Ascend devices")
     if args.modes[0] != "native" or len(set(args.modes)) != len(args.modes):
