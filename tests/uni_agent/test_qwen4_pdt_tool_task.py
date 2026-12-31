@@ -46,14 +46,14 @@ async def test_real_two_turn_contract(monkeypatch, answer, stop, score):
     result = await task._episode(SimpleNamespace(query=query), prompt, kwargs)
     first, start, seconds, end, second = log
     identity = dict(trajectory_id="uid_1_0", version=0)
-    assert first == (prompt, dict(pdt_request=dict(identity, turn_id=0, last_turn=False), max_tokens=16))
+    assert first == (prompt, dict(pdt_request=dict(identity, turn_id=0, last_turn=False), max_tokens=64))
     assert len(prompt) == 1
     # Nothing from the lookup can be sent before it has finished.
     assert start == dict(identity, request_id="uid_1_0:lookup", kind="tool_start", tool="multiples", prefix_tokens=24)
     assert seconds == pytest.approx(0.9)
     assert end == dict(identity, request_id="uid_1_0:lookup", kind="tool_end")
     messages, params = second
-    assert params == dict(pdt_request=dict(identity, turn_id=1, last_turn=True), max_tokens=8)
+    assert params == dict(pdt_request=dict(identity, turn_id=1, last_turn=True), max_tokens=192)
     assert messages[:-1] == [*prompt, {"role": "assistant", "content": " 2 "}]
     assert "1233, 1236" in messages[-1]["content"]
     assert result["finished"] == (stop == "stop")
@@ -177,7 +177,7 @@ async def test_gateway_masks_context_and_preserves_first_turn_routes(monkeypatch
     async def generate(*, prompt_ids, sampling_params, **_):
         turn = len(prefixes)
         assert sampling_params["pdt_request"]["turn_id"] == turn
-        assert sampling_params["max_tokens"] == [16, 8][turn]
+        assert sampling_params["max_tokens"] == [64, 192][turn]
         prefixes.append(prompt_ids)
         return TokenOutput(
             token_ids=[ord("2" if turn == 0 else "1"), 4],

@@ -65,7 +65,12 @@ class PDTFramework(GatewayAgentFramework):
                 or stats["num_failed_sessions"]
                 or stats["num_unfinished_episodes"]
             ):
-                raise RuntimeError(f"Incomplete or repeated PDT trajectories at step {global_steps}")
+                raise RuntimeError(
+                    f"Incomplete or repeated PDT trajectories at step {global_steps}: "
+                    f"written={len(self._written)} unique={len(set(self._written))} "
+                    f"missing={len(set(keys) - set(self._written))} "
+                    f"failed={stats['num_failed_sessions']} unfinished={stats['num_unfinished_episodes']}"
+                )
             if arm:
                 version = int(global_steps) - 1
                 receipt = await self._pdt_ingress.pdt_event.remote(

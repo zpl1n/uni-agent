@@ -28,7 +28,9 @@ async def _multiples(dividend, divisor, proposal):
 
 
 async def _generate(model, messages, identity, turn_id):
-    limit = 16 if turn_id == 0 else 8
+    # The rollout budget includes the observation and both model turns. Reserve
+    # 512 of the 768 positions for context, and let the model finish its answer.
+    limit = 64 if turn_id == 0 else 192
     request = dict(identity, turn_id=turn_id, last_turn=turn_id == 1)
     answer, calls, info = await model.query(messages, sampling_params={"pdt_request": request, "max_tokens": limit})
     if calls or info.get("finish_reason") not in ("stop", "length"):
@@ -75,6 +77,12 @@ async def _episode(model, raw_prompt, tools_kwargs):
     if result["prompt_tokens"] <= prefix:
         raise RuntimeError("PDT continuation omitted its observation")
     finished = result["finish_reason"] == "stop"
+    if not finished:
+        print(
+            f"UA_QWEN4_TRACE event=tool_truncated version={version} "
+            f"prompt_tokens={result['prompt_tokens']} completion_tokens={result['completion_tokens']}",
+            flush=True,
+        )
     score = float(finished and final["content"].strip() == str(dividend % divisor))
     return dict(
         reward=score,
