@@ -67,3 +67,15 @@ python examples/qwen4_rl/tp_online_reference.py \
 ```
 
 该脚本直接从 checkpoint 加载一个 TP4 和两个独立的 TP2 引擎，不执行权重转换和 PD 传输。它按每条轨迹实际生成的 token 还原后续输入，验证输入摘要后去重，再用不同的首请求顺序检查两个 TP2 副本。每个引擎单独保存贪心 token、采样对数概率和可用的前三个候选分数。`reference.json` 中 `same_tp_mismatches` 按正式请求统计与相同 TP 原生引擎的输出差异，`native_divergences` 按去重后的输入统计两个原生 TP 宽度之间的差异。该诊断不改变在线对照的一致性判定。
+
+### 逐层比较原生 TP2 与 TP4
+
+```bash
+python examples/qwen4_rl/tp_layer_bench.py \
+  --model-path "$MODEL" --sglang-root "$SGLANG_ROOT" \
+  --input-ids "$PROMPT_JSON" --peer-input-ids "$PEER_JSON" --output "$NEW_OUTPUT"
+```
+
+该实验在同一台机器上运行一个 TP4、两个 TP2 独立引擎，采用 BF16 权重、单请求贪心和 eager 前向。第二个 TP2 不装采集器，检查采集是否改变原生输出。每个输入先测原始路径，再分别把归约与路由投影的计算提高到 FP32，最后组合两种改动。每个引擎独立选择专家和生成 token。不同输入前缀的后续步骤不参与逐层比较。
+
+临时张量写在私有临时目录。输出目录只保留分数与误差统计。`layers-*.json` 中层号从 0 开始，`-1` 表示进入首层前。按 TP 顺序拼接输出投影的输入，对归约前的各 rank 部分和用 FP32 求和，再与实际归约结果分别比较。相对 L2 使用 TP4 对应张量的范数作分母。观察专家路由时应按专家 ID 集合统计不一致行数，权重按专家 ID 对齐。Top-K 集合不同仅说明路径从此分叉，需向前检查输入和归约差异。
